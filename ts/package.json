@@ -1,0 +1,75 @@
+{
+  "name": "@iris/calls",
+  "version": "0.1.5",
+  "license": "MIT",
+  "type": "module",
+  "sideEffects": false,
+  "repository": "https://git.iris.to/#/npub1xdhnr9mrv47kkrn95k6cwecearydeh8e895990n3acntwvmgk2dsdeeycm/iris-calls",
+  "homepage": "https://meet.iris.to/",
+  "description": "Shared Iris Call Protocol (IC03/IC04), SFrame E2EE, blind forwarding, topology, adaptation, quality ladders, AudioWorklet, and pinned libopus WASM codec.",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./protocolV3": {
+      "types": "./dist/protocolV3.d.ts",
+      "default": "./dist/protocolV3.js"
+    },
+    "./protocolV4": {
+      "types": "./dist/protocolV4.d.ts",
+      "default": "./dist/protocolV4.js"
+    },
+    "./crypto": {
+      "types": "./dist/crypto.d.ts",
+      "default": "./dist/crypto.js"
+    },
+    "./forwarder": {
+      "types": "./dist/forwarder.d.ts",
+      "default": "./dist/forwarder.js"
+    },
+    "./topology": {
+      "types": "./dist/topology.d.ts",
+      "default": "./dist/topology.js"
+    },
+    "./subscriptions": {
+      "types": "./dist/subscriptions.d.ts",
+      "default": "./dist/subscriptions.js"
+    },
+    "./adaptation": {
+      "types": "./dist/adaptation.d.ts",
+      "default": "./dist/adaptation.js"
+    },
+    "./quality": {
+      "types": "./dist/quality.d.ts",
+      "default": "./dist/quality.js"
+    },
+    "./audioWorklet": {
+      "types": "./dist/audioWorklet.d.ts",
+      "default": "./dist/audioWorklet.js"
+    },
+    "./opus": {
+      "types": "./dist/opus.d.ts",
+      "default": "./dist/opus.js"
+    },
+    "./opus/opus.wasm": "./dist/opus/opus.wasm"
+  },
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.json && node scripts/copy-opus.mjs",
+    "test": "pnpm build && node --test test.mjs"
+  },
+  "peerDependencies": {
+    "@fips/core": "*",
+    "@noble/hashes": "^2.0.0",
+    "nostr-tools": "^2.23.0"
+  },
+  "devDependencies": {
+    "@fips/core": "https://github.com/mmalmi/fips-ts/releases/download/runtime-v0.0.73/fips-core-0.0.68.tgz",
+    "@noble/hashes": "^2.4.0",
+    "nostr-tools": "2.23.5",
+    "typescript": "5.9.3"
+  }
+}

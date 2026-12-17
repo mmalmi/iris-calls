@@ -1,0 +1,36 @@
+[package]
+name = "iris-calls"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Shared pure-P2P Iris Call Protocol (IC04/IC4B/IC4C), SFrame ChaCha20-Poly1305 E2EE, blind forwarding, sharded topology, receiver subscriptions, and sans-IO group call session."
+repository = "https://git.iris.to/#/npub1xdhnr9mrv47kkrn95k6cwecearydeh8e895990n3acntwvmgk2dsdeeycm/iris-calls"
+homepage = "https://meet.iris.to/"
+readme = "README.md"
+keywords = ["iris", "calls", "sframe", "p2p", "nostr"]
+categories = ["multimedia::audio", "network-programming", "cryptography"]
+include = [
+  "/Cargo.toml",
+  "/LICENSE",
+  "/README.md",
+  "/rust/src/**",
+  "/rust/examples/**",
+  "/test-vectors/vectors.json",
+]
+
+[lib]
+name = "iris_calls"
+path = "rust/src/lib.rs"
+
+[[example]]
+name = "interop_cli"
+path = "rust/examples/interop_cli.rs"
+
+[dependencies]
+chacha20poly1305 = "0.10"
+hmac = "0.12"
+rand = "0.8"
+secp256k1 = { version = "0.30", features = ["rand", "global-context"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
