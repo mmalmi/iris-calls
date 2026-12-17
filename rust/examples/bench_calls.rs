@@ -14,8 +14,8 @@ use iris_calls::{
     },
     wire::{
         canonical_peer_from_xonly, compute_room_tag, decode_v4_bundle, encode_frame, is_v4_bundle,
-        sender_tag_from_peer, CallV4Frame, CallV4Header, CallV4Receiver, FLAG_ENCRYPTED,
-        FLAG_KEYFRAME, TRACK_AUDIO, TRACK_VIDEO_HIGH,
+        sender_tag_from_peer, CallV4Frame, CallV4Header, CallV4Nack, CallV4Receiver,
+        FLAG_ENCRYPTED, FLAG_KEYFRAME, TRACK_AUDIO, TRACK_VIDEO_HIGH, TRACK_VIDEO_LOW,
     },
 };
 use secp256k1::{Keypair, Secp256k1};
@@ -415,6 +415,199 @@ fn sim_failover() -> serde_json::Value {
     })
 }
 
+fn sim_video_production_routing() -> serde_json::Value {
+    let run_scenario = |n: usize, helpers: usize, thumbnails: usize, salt: u8| -> serde_json::Value {
+        let room_tag = compute_room_tag(&format!("vid-{n}-{helpers}"));
+        let keys = make_keys(n, salt);
+        let peers: Vec<String> = keys.iter().map(|k| k.2.clone()).collect();
+        let tags: Vec<u32> = keys.iter().map(|k| k.3).collect();
+
+        let mut topo = CallTopology::new(peers[0].clone());
+        for i in 0..n {
+            topo.update_capability(PeerCapability {
+                peer: peers[i].clone(),
+                direct: true,
+                rtt_ms: 20,
+                uplink_kbps: if i < helpers { 50_000 } else { 4_000 },
+                mobile: i >= helpers,
+                background: false,
+                max_fanout: if i < helpers { 24 } else { 0 },
+                overloaded: false,
+            });
+        }
+        let mut forwarders: BTreeMap<String, CallForwarder> = BTreeMap::new();
+        let mut helper_out_bytes: BTreeMap<String, u64> = BTreeMap::new();
+        let mut helper_out_pkts: BTreeMap<String, u64> = BTreeMap::new();
+        for h in 0..helpers {
+            forwarders.insert(peers[h].clone(), CallForwarder::new(room_tag));
+            helper_out_bytes.insert(peers[h].clone(), 0);
+            helper_out_pkts.insert(peers[h].clone(), 0);
+        }
+
+        let eligible = topo.eligible_helpers(0);
+        let opts = ListenerRouteOptions::default();
+        let presenter_idx = helpers;
+        for v in 0..n {
+            let viewer = &peers[v];
+            let mut by_helper: BTreeMap<String, Vec<ForwarderSubscriptionEntry>> = BTreeMap::new();
+            let mut add_sub = |hp: String, sender_tag: u32, track: u8| {
+                let list = by_helper.entry(hp).or_default();
+                if let Some(existing) = list.iter_mut().find(|e| e.sender_tag == sender_tag) {
+                    if !existing.tracks.contains(&track) {
+                        existing.tracks.push(track);
+                    }
+                } else {
+                    list.push(ForwarderSubscriptionEntry {
+                        sender_tag,
+                        tracks: vec![track],
+                    });
+                }
+            };
+            if v != presenter_idx {
+                let hd_route = topo.listener_helper_for_track_with_eligible(
+                    &eligible,
+                    &peers[presenter_idx],
+                    tags[presenter_idx],
+                    TRACK_VIDEO_HIGH,
+                    viewer,
+                    opts,
+                );
+                if hd_route.mode == CallTopologyMode::Assisted {
+                    if let Some(hp) = hd_route.primary {
+                        add_sub(hp, tags[presenter_idx], TRACK_VIDEO_HIGH);
+                    }
+                }
+            }
+            for t in 1..=thumbnails {
+                let s_idx = presenter_idx + t;
+                if s_idx >= n || s_idx == v {
+                    continue;
+                }
+                let low_route = topo.listener_helper_for_track_with_eligible(
+                    &eligible,
+                    &peers[s_idx],
+                    tags[s_idx],
+                    TRACK_VIDEO_LOW,
+                    viewer,
+                    opts,
+                );
+                if low_route.mode == CallTopologyMode::Assisted {
+                    if let Some(hp) = low_route.primary {
+                        add_sub(hp, tags[s_idx], TRACK_VIDEO_LOW);
+                    }
+                }
+            }
+            for (hp, entries) in by_helper {
+                forwarders
+                    .get_mut(&hp)
+                    .unwrap()
+                    .set_subscriptions(viewer, &entries);
+            }
+        }
+
+        let mut ring = SenderKeyRing::new(room_tag);
+        let (epoch, _) = ring.rotate_local_epoch();
+        let hd_plain = vec![0x33u8; 5000];
+        let low_plain = vec![0x44u8; 1250];
+        let hd_helpers: Vec<String> = forwarders
+            .iter()
+            .filter(|(_, f)| f.upstream_tracks(tags[presenter_idx]).contains(&TRACK_VIDEO_HIGH))
+            .map(|(hp, _)| hp.clone())
+            .collect();
+        let mut presenter_upload_bytes = 0u64;
+        let base_now = Instant::now();
+        let t0 = Instant::now();
+
+        for f in 0..30u32 {
+            let hdr = CallV4Header {
+                room_tag,
+                sender_tag: tags[presenter_idx],
+                track_id: TRACK_VIDEO_HIGH,
+                flags: (if f == 0 { FLAG_KEYFRAME } else { 0 }) | FLAG_ENCRYPTED,
+                key_epoch: epoch,
+                seq: f + 1,
+                timestamp_us: u64::from(f) * 33_333,
+            };
+            let sealed = ring.seal_local_frame(&hdr, &hd_plain).unwrap();
+            let pkts = encode_frame(&CallV4Frame {
+                header: hdr,
+                payload: sealed,
+            });
+            let now = base_now + Duration::from_millis(u64::from(f) * 33);
+            for hp in &hd_helpers {
+                let fwd = forwarders.get_mut(hp).unwrap();
+                for pkt in &pkts {
+                    presenter_upload_bytes += pkt.len() as u64;
+                    for dec in fwd.ingest_datagram(&peers[presenter_idx], pkt, now, |_| 0) {
+                        *helper_out_bytes.get_mut(hp).unwrap() += dec.packet.len() as u64;
+                        *helper_out_pkts.get_mut(hp).unwrap() += 1;
+                    }
+                }
+            }
+        }
+        for t in 1..=thumbnails {
+            let s_idx = presenter_idx + t;
+            if s_idx >= n {
+                continue;
+            }
+            let low_helpers: Vec<String> = forwarders
+                .iter()
+                .filter(|(_, f)| f.upstream_tracks(tags[s_idx]).contains(&TRACK_VIDEO_LOW))
+                .map(|(hp, _)| hp.clone())
+                .collect();
+            for f in 0..15u32 {
+                let hdr = CallV4Header {
+                    room_tag,
+                    sender_tag: tags[s_idx],
+                    track_id: TRACK_VIDEO_LOW,
+                    flags: (if f == 0 { FLAG_KEYFRAME } else { 0 }) | FLAG_ENCRYPTED,
+                    key_epoch: epoch,
+                    seq: f + 1,
+                    timestamp_us: u64::from(f) * 66_666,
+                };
+                let sealed = ring.seal_local_frame(&hdr, &low_plain).unwrap();
+                let pkts = encode_frame(&CallV4Frame {
+                    header: hdr,
+                    payload: sealed,
+                });
+                let now = base_now + Duration::from_millis(u64::from(f) * 66);
+                for hp in &low_helpers {
+                    let fwd = forwarders.get_mut(hp).unwrap();
+                    for pkt in &pkts {
+                        for dec in fwd.ingest_datagram(&peers[s_idx], pkt, now, |_| 0) {
+                            *helper_out_bytes.get_mut(hp).unwrap() += dec.packet.len() as u64;
+                            *helper_out_pkts.get_mut(hp).unwrap() += 1;
+                        }
+                    }
+                }
+            }
+        }
+        let cpu_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        serde_json::json!({
+            "hd_upload_helpers": hd_helpers.len(),
+            "presenter_upload_mbps": to_mbps(presenter_upload_bytes),
+            "peak_helper_mbps": to_mbps(*helper_out_bytes.values().max().unwrap_or(&0)),
+            "peak_helper_pkts_s": *helper_out_pkts.values().max().unwrap_or(&0),
+            "sim_1s_cpu_ms": (cpu_ms * 100.0).round() / 100.0,
+        })
+    };
+
+    let s16 = run_scenario(16, 4, 8, 37);
+    let s20 = run_scenario(20, 4, 8, 41);
+    let s50 = run_scenario(50, 8, 0, 43);
+    assert_eq!(s16["hd_upload_helpers"].as_u64(), Some(3));
+    assert!(s16["peak_helper_mbps"].as_f64().unwrap() < 15.0);
+    assert_eq!(s20["hd_upload_helpers"].as_u64(), Some(4));
+    assert!(s20["peak_helper_mbps"].as_f64().unwrap() < 16.0);
+    assert_eq!(s50["hd_upload_helpers"].as_u64(), Some(4));
+    assert!(s50["peak_helper_mbps"].as_f64().unwrap() < 20.0);
+    serde_json::json!({
+        "interactive_16p_1hd_8low_4helpers": s16,
+        "interactive_20p_1hd_8low_4helpers": s20,
+        "stage_50p_1hd_8helpers": s50,
+    })
+}
+
 fn micro_benchmarks() -> serde_json::Value {
     let room_tag = compute_room_tag("micro-bench-room");
     let keys = make_keys(1, 31);
@@ -621,8 +814,92 @@ fn micro_benchmarks() -> serde_json::Value {
     }
     let origin_commit_16_us = t0.elapsed().as_secs_f64() * 1e6 / f64::from(commit_iters);
 
+    // 7. Video 5-fragment HD reassembly (2,000 frames = 10,000 fragments)
+    let vid_frames = 2_000u32;
+    let vid_rx_pkts: Vec<Vec<Vec<u8>>> = (0..vid_frames)
+        .map(|i| {
+            encode_frame(&CallV4Frame {
+                header: CallV4Header {
+                    room_tag,
+                    sender_tag: alice_tag,
+                    track_id: TRACK_VIDEO_HIGH,
+                    flags: FLAG_ENCRYPTED | if i % 30 == 0 { FLAG_KEYFRAME } else { 0 },
+                    key_epoch: epoch,
+                    seq: i + 1,
+                    timestamp_us: u64::from(i) * 33_333,
+                },
+                payload: vec![(i & 0xff) as u8; 5016],
+            })
+        })
+        .collect();
+    let mut vid_rx = CallV4Receiver::new_deferred(room_tag);
+    let t0 = Instant::now();
+    for (i, pkts) in vid_rx_pkts.iter().enumerate() {
+        let now = base_now + Duration::from_millis((i as u64) * 33);
+        let mut assembled = None;
+        for p in pkts {
+            assembled = vid_rx.receive(p, now);
+        }
+        let f = assembled.expect("vid rx ok");
+        assert!(vid_rx.accept_verified(&f.header, now));
+    }
+    let video_reassembly_5frag_us = t0.elapsed().as_secs_f64() * 1e6 / f64::from(vid_frames);
+
+    // 8. Video forwarder ingest (5-fragment HD frame -> NACK cache + 16 subscribers) + NACK repair
+    let mut vid_fwd = CallForwarder::new(room_tag);
+    let vid_sub_entries = vec![ForwarderSubscriptionEntry {
+        sender_tag: alice_tag,
+        tracks: vec![TRACK_VIDEO_HIGH],
+    }];
+    for sub in &sub_peers {
+        vid_fwd.set_subscriptions(sub, &vid_sub_entries);
+    }
+    let vid_fwd_frames = 600usize;
+    let mut vid_out_total = 0usize;
+    let t0 = Instant::now();
+    for i in 0..vid_fwd_frames {
+        let now = base_now + Duration::from_millis((i as u64) * 33);
+        for p in &vid_rx_pkts[i] {
+            vid_out_total += vid_fwd.ingest_datagram(alice_peer, p, now, |_| 0).len();
+        }
+    }
+    let video_forwarder_5frag_16sub_us = t0.elapsed().as_secs_f64() * 1e6 / (vid_fwd_frames as f64);
+
+    let mut vid_shared_total = 0usize;
+    let t0 = Instant::now();
+    for i in 0..vid_fwd_frames {
+        let now = base_now + Duration::from_millis(((i + 700) as u64) * 33);
+        for p in &vid_rx_pkts[i + 700] {
+            vid_shared_total += vid_fwd
+                .ingest_datagram_shared(alice_peer, p, now, |_| 0)
+                .len();
+        }
+    }
+    let video_forwarder_shared_5frag_16sub_us =
+        t0.elapsed().as_secs_f64() * 1e6 / (vid_fwd_frames as f64);
+
+    let latest_seq = (vid_fwd_frames + 700) as u32;
+    let latest_now = base_now + Duration::from_millis(((vid_fwd_frames + 699) as u64) * 33 + 20);
+    let nack_iters = 500usize;
+    let t0 = Instant::now();
+    for i in 0..nack_iters {
+        let sub = &sub_peers[i % sub_peers.len()];
+        let repaired = vid_fwd.resolve_nack(
+            sub,
+            &CallV4Nack {
+                sender_tag: alice_tag,
+                track_id: TRACK_VIDEO_HIGH,
+                seq: latest_seq,
+                missing: vec![1, 3],
+            },
+            latest_now,
+        );
+        assert_eq!(repaired.len(), 2);
+    }
+    let video_nack_2frag_us = t0.elapsed().as_secs_f64() * 1e6 / (nack_iters as f64);
+
     // Sanity check unique route count
-    let _unused: BTreeSet<usize> = BTreeSet::from([route_sink, out_total]);
+    let _unused: BTreeSet<usize> = BTreeSet::from([route_sink, out_total + vid_out_total + vid_shared_total]);
 
     serde_json::json!({
         "sframe_seal_open_5kb_us": (sframe_5kb_us * 100.0).round() / 100.0,
@@ -631,13 +908,18 @@ fn micro_benchmarks() -> serde_json::Value {
         "forwarder_4spk_16sub_tick_us": (forwarder_tick_us * 100.0).round() / 100.0,
         "topology_64p_560routes_us": (topo64_us * 10.0).round() / 10.0,
         "origin_commit_16frames_us": (origin_commit_16_us * 10.0).round() / 10.0,
-        "forwarder_out_datagrams_sanity": out_total,
+        "video_reassembly_5frag_us": (video_reassembly_5frag_us * 100.0).round() / 100.0,
+        "video_forwarder_5frag_16sub_us": (video_forwarder_5frag_16sub_us * 100.0).round() / 100.0,
+        "video_forwarder_shared_5frag_16sub_us": (video_forwarder_shared_5frag_16sub_us * 100.0).round() / 100.0,
+        "video_nack_2frag_us": (video_nack_2frag_us * 100.0).round() / 100.0,
+        "forwarder_out_datagrams_sanity": out_total + vid_out_total + vid_shared_total,
     })
 }
 
 fn main() {
     let report = serde_json::json!({
         "runtime": "rust release",
+        "sim_video_production_routing": sim_video_production_routing(),
         "sim_64p_10_talkers": sim_64p_10_talkers(),
         "sim_failover": sim_failover(),
         "micro_us": micro_benchmarks(),

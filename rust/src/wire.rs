@@ -669,7 +669,11 @@ impl CallV4Receiver {
             });
         }
 
-        if !self.partial.contains_key(&f_key) {
+        let frag_count = parsed.frag_count as usize;
+        let frag_index = parsed.frag_index as usize;
+        let entry = if let Some(existing) = self.partial.get_mut(&f_key) {
+            existing
+        } else {
             while self.partial.len() >= MAX_PARTIAL {
                 if let Some(old) = self.partial_order.pop_front() {
                     self.partial.remove(&old);
@@ -677,28 +681,20 @@ impl CallV4Receiver {
                     break;
                 }
             }
-            self.partial.insert(
-                f_key,
-                PartialFrame {
-                    created: now,
-                    nack_at: None,
-                    attempts: 0,
-                    header: h,
-                    received: 0,
-                    bytes: 0,
-                    chunks: vec![None; parsed.frag_count as usize],
-                },
-            );
             self.partial_order.push_back(f_key);
-        }
-
-        let entry = self.partial.get_mut(&f_key)?;
-        if entry.chunks.len() != parsed.frag_count as usize
+            self.partial.entry(f_key).or_insert_with(|| PartialFrame {
+                created: now,
+                nack_at: None,
+                attempts: 0,
+                header: h,
+                received: 0,
+                bytes: 0,
+                chunks: vec![None; frag_count],
+            })
+        };
+        if entry.chunks.len() != frag_count
             || entry.header != h
-            || entry
-                .chunks
-                .get(parsed.frag_index as usize)
-                .is_none_or(Option::is_some)
+            || entry.chunks.get(frag_index).is_none_or(Option::is_some)
         {
             return None;
         }
@@ -707,10 +703,10 @@ impl CallV4Receiver {
             self.partial.remove(&f_key);
             return None;
         }
-        let slot = entry.chunks.get_mut(parsed.frag_index as usize)?;
+        let slot = entry.chunks.get_mut(frag_index)?;
         *slot = Some(body.to_vec());
         entry.received += 1;
-        if entry.received != entry.chunks.len() {
+        if entry.received != frag_count {
             return None;
         }
 

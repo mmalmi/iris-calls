@@ -20,6 +20,33 @@ function routeKey(senderTag: number, trackId: TrackId): number {
   return (senderTag >>> 0) * 8 + trackId
 }
 
+/** Exact collision-free 40-bit integer key for `(seq, fragIndex)` since `fragIndex < 256` (`MAX_VIDEO_V4_BYTES / CHUNK_V4 <= 239`). */
+function packetCacheKey(seq: number, fragIndex: number): number {
+  return (seq >>> 0) * 256 + (fragIndex & 0xff)
+}
+
+interface PacketQueue {
+  items: Uint8Array[]
+  head: number
+}
+
+function queueLen(q: PacketQueue): number {
+  return q.items.length - q.head
+}
+
+function queueShift(q: PacketQueue): Uint8Array | undefined {
+  if (q.head >= q.items.length) return undefined
+  const item = q.items[q.head++]
+  if (q.head >= q.items.length) {
+    q.items.length = 0
+    q.head = 0
+  } else if (q.head >= 32 && q.head * 2 >= q.items.length) {
+    q.items = q.items.slice(q.head)
+    q.head = 0
+  }
+  return item
+}
+
 export interface ForwarderSubscriptionEntry {
   senderTag: number
   senderPeer?: string
@@ -112,16 +139,21 @@ export class CallForwarder {
   // senderTag -> sorted TrackId[] currently demanded upstream
   private upstream = new Map<number, TrackId[]>()
 
-  // Bounded raw datagram cache for local hop-by-hop NACK repair.
-  // key: "senderTag:trackId:seq:fragIndex"
-  private cache = new Map<string, CachedDatagram>()
+  // Bounded raw datagram cache for local hop-by-hop NACK repair (zero-string-alloc numeric keys + ring eviction).
+  private cacheByRoute = new Map<number, Map<number, CachedDatagram>>()
+  private cacheRingRoute: Float64Array
+  private cacheRingPkt: Float64Array
+  private cacheRingTime: Float64Array
+  private cacheRingCap: number
+  private cacheHead = 0
+  private cacheCount = 0
   private cacheBytes = 0
   private lastCachePrune = -Infinity
 
-  // Per-subscriber bounded audio & video queues (audio is always prioritized ahead of video).
-  private audioQueues = new Map<string, Uint8Array[]>()
+  // Per-subscriber bounded O(1) audio & video queues (audio is always prioritized ahead of video).
+  private audioQueues = new Map<string, PacketQueue>()
   private audioPumping = new Set<string>()
-  private videoQueues = new Map<string, Uint8Array[]>()
+  private videoQueues = new Map<string, PacketQueue>()
   private videoPumping = new Set<string>()
 
   // Cross-speaker opaque IC4B audio bundling state per subscriber (reused across ticks).
@@ -182,6 +214,10 @@ export class CallForwarder {
     this.maxOutPacketsPerSec = options.maxOutPacketsPerSec ?? Number.POSITIVE_INFINITY
     this.overloadRecoveryMs = Math.max(500, options.overloadRecoveryMs ?? 5000)
     this.keyframeCooldownMs = options.keyframeCooldownMs ?? 500
+    this.cacheRingCap = Math.max(16, this.maxCachePackets)
+    this.cacheRingRoute = new Float64Array(this.cacheRingCap)
+    this.cacheRingPkt = new Float64Array(this.cacheRingCap)
+    this.cacheRingTime = new Float64Array(this.cacheRingCap)
   }
 
   setSubscriberBundleSupport(subscriberPeer: string, supported: boolean) {
@@ -204,7 +240,7 @@ export class CallForwarder {
   stats(): CallForwarderStats {
     return {
       ...this.metrics,
-      cachePackets: this.cache.size,
+      cachePackets: this.cacheCount,
       cacheBytes: this.cacheBytes,
       overloaded: this.overloaded,
       outBytesPerSec: Math.max(this.lastOutBytesPerSec, this.rateWindowBytes),
@@ -352,33 +388,55 @@ export class CallForwarder {
     return true
   }
 
+  private async pumpAudio(dst: string, queue: PacketQueue, first: Uint8Array, now: number): Promise<void> {
+    try {
+      let next: Uint8Array | undefined = first
+      while (next !== undefined && this.subscriberWants.has(dst)) {
+        this.recordOut(next.byteLength, now)
+        await this.sendDatagram(dst, next)
+        next = queueShift(queue)
+      }
+    } catch {
+      // Per-subscriber failure must never stall other subscribers.
+    } finally {
+      this.audioPumping.delete(dst)
+    }
+  }
+
+  private async pumpVideo(dst: string, queue: PacketQueue, first: Uint8Array, now: number): Promise<void> {
+    try {
+      let next: Uint8Array | undefined = first
+      while (next !== undefined && this.subscriberWants.has(dst)) {
+        this.recordOut(next.byteLength, now)
+        await this.sendDatagram(dst, next)
+        next = queueShift(queue)
+      }
+    } catch {
+      // Per-subscriber failure must never stall other subscribers.
+    } finally {
+      this.videoPumping.delete(dst)
+    }
+  }
+
   private enqueueAudioPacket(dst: string, payload: Uint8Array, now: number): Promise<void> | null {
     let queue = this.audioQueues.get(dst)
     if (!queue) {
-      queue = []
+      queue = { items: [], head: 0 }
       this.audioQueues.set(dst, queue)
     }
-    if (queue.length >= this.maxAudioQueuePacketsPerSubscriber) {
+    if (!this.audioPumping.has(dst) && queue.head === queue.items.length) {
+      this.audioPumping.add(dst)
+      return this.pumpAudio(dst, queue, payload, now)
+    }
+    if (queueLen(queue) >= this.maxAudioQueuePacketsPerSubscriber) {
       // Head-drop oldest audio packet so listener always receives freshest speech under stall.
-      queue.shift()
+      queueShift(queue)
       this.metrics.droppedAudioBackpressure++
     }
-    queue.push(payload)
+    queue.items.push(payload)
     if (this.audioPumping.has(dst)) return null
     this.audioPumping.add(dst)
-    return (async () => {
-      try {
-        while (queue.length > 0 && this.subscriberWants.has(dst)) {
-          const next = queue.shift()!
-          this.recordOut(next.byteLength, now)
-          await this.sendDatagram(dst, next)
-        }
-      } catch {
-        // Per-subscriber failure must never stall other subscribers.
-      } finally {
-        this.audioPumping.delete(dst)
-      }
-    })()
+    return this.pumpAudio(dst, queue, queueShift(queue)!, now)
   }
 
   private scheduleBundleFlush() {
@@ -456,31 +514,54 @@ export class CallForwarder {
     }
   }
 
-  private pruneCache(now: number) {
-    this.lastCachePrune = now
-    for (const [key, item] of this.cache) {
-      if (now - item.createdAt > this.cacheTtlMs) {
-        this.cache.delete(key)
-        this.cacheBytes -= item.payload.byteLength
-      } else {
-        break
+  private popOldestCache() {
+    if (this.cacheCount === 0) return
+    const idx = this.cacheHead
+    const rKey = this.cacheRingRoute[idx]
+    const pKey = this.cacheRingPkt[idx]
+    this.cacheHead = idx + 1 >= this.cacheRingCap ? 0 : idx + 1
+    this.cacheCount--
+    const perRoute = this.cacheByRoute.get(rKey)
+    if (perRoute) {
+      const removed = perRoute.get(pKey)
+      if (removed) {
+        this.cacheBytes -= removed.payload.byteLength
+        perRoute.delete(pKey)
+        if (perRoute.size === 0) this.cacheByRoute.delete(rKey)
       }
-    }
-    while (this.cache.size > this.maxCachePackets || this.cacheBytes > this.maxCacheBytes) {
-      const oldest = this.cache.entries().next().value as [string, CachedDatagram] | undefined
-      if (!oldest) break
-      this.cache.delete(oldest[0])
-      this.cacheBytes -= oldest[1].payload.byteLength
     }
   }
 
-  private rememberPacket(senderTag: number, trackId: TrackId, seq: number, fragIndex: number, payload: Uint8Array, now: number) {
-    const key = `${senderTag >>> 0}:${trackId}:${seq >>> 0}:${fragIndex}`
-    if (this.cache.has(key)) return
-    this.cache.set(key, { createdAt: now, payload })
+  private pruneCache(now: number) {
+    this.lastCachePrune = now
+    while (this.cacheCount > 0 && now - this.cacheRingTime[this.cacheHead] > this.cacheTtlMs) {
+      this.popOldestCache()
+    }
+    while (this.cacheCount > this.maxCachePackets || this.cacheBytes > this.maxCacheBytes) {
+      this.popOldestCache()
+    }
+  }
+
+  private rememberPacket(rKey: number, seq: number, fragIndex: number, payload: Uint8Array, now: number) {
+    const pKey = packetCacheKey(seq, fragIndex)
+    let perRoute = this.cacheByRoute.get(rKey)
+    if (perRoute?.has(pKey)) return
+    if (this.cacheCount >= this.cacheRingCap) {
+      this.popOldestCache()
+    }
+    if (!perRoute) {
+      perRoute = new Map<number, CachedDatagram>()
+      this.cacheByRoute.set(rKey, perRoute)
+    }
+    perRoute.set(pKey, { createdAt: now, payload })
+    const slot = (this.cacheHead + this.cacheCount) % this.cacheRingCap
+    this.cacheRingRoute[slot] = rKey
+    this.cacheRingPkt[slot] = pKey
+    this.cacheRingTime[slot] = now
+    this.cacheCount++
     this.cacheBytes += payload.byteLength
     if (
-      this.cache.size > this.maxCachePackets
+      this.cacheCount > this.maxCachePackets
       || this.cacheBytes > this.maxCacheBytes
       || now - this.lastCachePrune >= 25
       || now < this.lastCachePrune
@@ -504,20 +585,29 @@ export class CallForwarder {
 
   /** Answers rate-limited downstream fragment NACKs directly from local cache without hitting the publisher. */
   async handleNack(subscriberPeer: string, nack: CallV4Nack, now = performance.now()): Promise<number> {
-    this.pruneCache(now)
-    const route = this.routes.get(routeKey(nack.senderTag, nack.trackId))
+    if (now - this.lastCachePrune >= 25 || now < this.lastCachePrune) {
+      this.pruneCache(now)
+    }
+    const rKey = routeKey(nack.senderTag, nack.trackId)
+    const route = this.routes.get(rKey)
     if (!route || !route.has(subscriberPeer)) return 0
+    const perRoute = this.cacheByRoute.get(rKey)
+    if (!perRoute || perRoute.size === 0) return 0
     let window = this.nackWindows.get(subscriberPeer)
     if (!window || now - window.windowStart >= 1000) {
       window = { windowStart: now, count: 0 }
       this.nackWindows.set(subscriberPeer, window)
     }
     let sent = 0
-    for (const fragIndex of new Set(nack.missing)) {
+    const missing = nack.missing.length <= 2 ? nack.missing : [...new Set(nack.missing)]
+    let prevFrag = -1
+    for (let i = 0; i < missing.length; i++) {
+      const fragIndex = missing[i]
+      if (nack.missing.length <= 2 && fragIndex === prevFrag) continue
+      prevFrag = fragIndex
       if (window.count >= MAX_NACK_PACKETS_PER_SEC) break
-      const key = `${nack.senderTag >>> 0}:${nack.trackId}:${nack.seq >>> 0}:${fragIndex}`
-      const cached = this.cache.get(key)
-      if (!cached) continue
+      const cached = perRoute.get(packetCacheKey(nack.seq, fragIndex))
+      if (!cached || now - cached.createdAt > this.cacheTtlMs) continue
       try {
         window.count++
         await this.sendDatagram(subscriberPeer, cached.payload)
@@ -542,12 +632,13 @@ export class CallForwarder {
     this.metrics.inPackets++
     this.metrics.inBytes += packet.byteLength
 
+    const rKey = routeKey(header.senderTag, header.trackId)
     const isAudio = header.trackId === TRACK_AUDIO
     if (!isAudio) {
-      this.rememberPacket(header.senderTag, header.trackId, header.seq, header.fragIndex, packet, now)
+      this.rememberPacket(rKey, header.seq, header.fragIndex, packet, now)
     }
 
-    const route = this.routes.get(routeKey(header.senderTag, header.trackId))
+    const route = this.routes.get(rKey)
     if (!route || route.size === 0) return 0
 
     if (isAudio && !this.allowAudioSpeaker(header.senderTag, now)) {
@@ -598,44 +689,39 @@ export class CallForwarder {
 
       let queue = this.videoQueues.get(dst)
       if (!queue) {
-        queue = []
+        queue = { items: [], head: 0 }
         this.videoQueues.set(dst, queue)
       }
       const busy = this.videoPumping.has(dst)
+      if (!busy && queue.head === queue.items.length) {
+        forwarded++
+        this.videoPumping.add(dst)
+        if (!jobs) jobs = []
+        jobs.push(this.pumpVideo(dst, queue, packet, now))
+        continue
+      }
+      const qLen = queueLen(queue)
 
       // Active queue management under real subscriber congestion:
       // 1) Shed discardable temporal frames first; 2) shed deltas when full; 3) always preserve keyframes.
-      if (busy && isDiscardable && queue.length >= aqmThreshold) {
+      if (busy && isDiscardable && qLen >= aqmThreshold) {
         this.metrics.droppedDiscardable++
         continue
       }
-      if (busy && !isKeyframe && queue.length >= this.maxSubscriberQueuePackets) {
+      if (busy && !isKeyframe && qLen >= this.maxSubscriberQueuePackets) {
         this.metrics.droppedBackpressure++
         continue
       }
-      if (isKeyframe && queue.length >= this.maxSubscriberQueuePackets * 2) {
-        queue.shift()
+      if (isKeyframe && qLen >= this.maxSubscriberQueuePackets * 2) {
+        queueShift(queue)
       }
 
       forwarded++
-      queue.push(packet)
+      queue.items.push(packet)
       if (!busy) {
         this.videoPumping.add(dst)
-        const q = queue
         if (!jobs) jobs = []
-        jobs.push((async () => {
-          try {
-            while (q.length > 0 && this.subscriberWants.has(dst)) {
-              const next = q.shift()!
-              this.recordOut(next.byteLength, now)
-              await this.sendDatagram(dst, next)
-            }
-          } catch {
-            // Per-subscriber failure must never stall other subscribers.
-          } finally {
-            this.videoPumping.delete(dst)
-          }
-        })())
+        jobs.push(this.pumpVideo(dst, queue, queueShift(queue)!, now))
       }
     }
 
@@ -651,7 +737,9 @@ export class CallForwarder {
     this.subscriberWants.clear()
     this.routes.clear()
     this.upstream.clear()
-    this.cache.clear()
+    this.cacheByRoute.clear()
+    this.cacheHead = 0
+    this.cacheCount = 0
     this.cacheBytes = 0
     this.lastCachePrune = -Infinity
     this.audioQueues.clear()

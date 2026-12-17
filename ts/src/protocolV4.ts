@@ -314,6 +314,7 @@ export function encodeCallV4(frame: CallV4Frame): Uint8Array[] {
 }
 
 interface PartialV4 {
+  tKey: number
   created: number
   nackAt?: number
   attempts: number
@@ -327,17 +328,15 @@ interface PartialV4 {
   received: number
   bytes: number
   chunks: Array<Uint8Array | undefined>
+  done?: boolean
 }
 
 function trackKeyNum(senderTag: number, trackId: TrackId): number {
   return (senderTag >>> 0) * 8 + trackId
 }
 
-function frameKey(senderTag: number, trackId: TrackId, seq: number): string {
-  return `${senderTag >>> 0}:${trackId}:${seq >>> 0}`
-}
-
 const REPLAY_WINDOW = 256
+const MAX_PARTIAL = 48
 const MAX_COMPLETED = 512
 const EXPIRE_INTERVAL_MS = 50
 
@@ -369,7 +368,11 @@ function shiftReplayLeft(bitmap: Uint32Array, shift: number) {
 
 /** Bounded multi-sender, multi-track fragment reassembler with local NACK tracking and O(1) 256-bit anti-replay. */
 export class CallV4Receiver {
-  private partial = new Map<string, PartialV4>()
+  // Zero-string-alloc partial video frame reassembly: tKey -> Map<seq, PartialV4>, ordered by insertion.
+  private partialByTrack = new Map<number, Map<number, PartialV4>>()
+  private partialOrder: PartialV4[] = []
+  private partialOrderHead = 0
+  private partialCount = 0
   // Zero-string-alloc completed frame tracker: per-track Set<seq> backed by a 512-slot ring buffer.
   private completedByTrack = new Map<number, Set<number>>()
   private completedTKey = new Float64Array(MAX_COMPLETED)
@@ -393,13 +396,55 @@ export class CallV4Receiver {
     return this.first.get(trackKeyNum(senderTag, trackId))
   }
 
+  private deletePartial(entry: PartialV4) {
+    if (entry.done) return
+    entry.done = true
+    this.partialCount--
+    const perTrack = this.partialByTrack.get(entry.tKey)
+    if (perTrack) {
+      perTrack.delete(entry.seq)
+      if (perTrack.size === 0) this.partialByTrack.delete(entry.tKey)
+    }
+  }
+
+  private compactPartialOrder() {
+    while (this.partialOrderHead < this.partialOrder.length && this.partialOrder[this.partialOrderHead].done) {
+      this.partialOrderHead++
+    }
+    if (this.partialOrderHead >= this.partialOrder.length) {
+      this.partialOrder.length = 0
+      this.partialOrderHead = 0
+    } else if (this.partialOrderHead >= 32 && this.partialOrderHead * 2 >= this.partialOrder.length) {
+      this.partialOrder = this.partialOrder.slice(this.partialOrderHead)
+      this.partialOrderHead = 0
+    }
+  }
+
+  private evictOldestPartial() {
+    this.compactPartialOrder()
+    if (this.partialOrderHead < this.partialOrder.length) {
+      const oldest = this.partialOrder[this.partialOrderHead++]
+      this.deletePartial(oldest)
+      this.compactPartialOrder()
+    }
+  }
+
   resetTrack(senderTag: number, trackId: TrackId) {
     const tKey = trackKeyNum(senderTag, trackId)
     this.highest.delete(tKey)
     this.first.delete(tKey)
     this.replay.delete(tKey)
-    const prefix = `${senderTag >>> 0}:${trackId}:`
-    for (const key of this.partial.keys()) if (key.startsWith(prefix)) this.partial.delete(key)
+    const perTrack = this.partialByTrack.get(tKey)
+    if (perTrack) {
+      for (const entry of perTrack.values()) {
+        if (!entry.done) {
+          entry.done = true
+          this.partialCount--
+        }
+      }
+      this.partialByTrack.delete(tKey)
+      this.compactPartialOrder()
+    }
   }
 
   removeSender(senderTag: number) {
@@ -410,9 +455,18 @@ export class CallV4Receiver {
       this.highest.delete(tKey)
       this.first.delete(tKey)
       this.completedByTrack.delete(tKey)
+      const perTrack = this.partialByTrack.get(tKey)
+      if (perTrack) {
+        for (const entry of perTrack.values()) {
+          if (!entry.done) {
+            entry.done = true
+            this.partialCount--
+          }
+        }
+        this.partialByTrack.delete(tKey)
+      }
     }
-    const prefix = `${tag}:`
-    for (const key of this.partial.keys()) if (key.startsWith(prefix)) this.partial.delete(key)
+    this.compactPartialOrder()
   }
 
   private isReplayed(tKey: number, uSeq: number): boolean {
@@ -477,10 +531,30 @@ export class CallV4Receiver {
     const monotonic = now >= this.lastNow
     if (monotonic) this.lastNow = now
     this.lastExpire = now
-    if (this.partial.size > 0) {
-      for (const [key, frame] of this.partial) {
-        if (now - frame.created > FRAME_TTL_MS) this.partial.delete(key)
-        else if (monotonic) break
+    if (this.partialCount > 0) {
+      if (monotonic) {
+        this.compactPartialOrder()
+        while (this.partialOrderHead < this.partialOrder.length) {
+          const entry = this.partialOrder[this.partialOrderHead]
+          if (entry.done) {
+            this.partialOrderHead++
+            continue
+          }
+          if (now - entry.created > FRAME_TTL_MS) {
+            this.partialOrderHead++
+            this.deletePartial(entry)
+          } else {
+            break
+          }
+        }
+        this.compactPartialOrder()
+      } else {
+        for (const perTrack of this.partialByTrack.values()) {
+          for (const entry of perTrack.values()) {
+            if (now - entry.created > FRAME_TTL_MS) this.deletePartial(entry)
+          }
+        }
+        this.compactPartialOrder()
       }
     }
     if (monotonic) {
@@ -533,20 +607,22 @@ export class CallV4Receiver {
   missingNacks(now = performance.now()): CallV4Nack[] {
     this.expire(now)
     const out: CallV4Nack[] = []
-    for (const frame of this.partial.values()) {
-      if (frame.trackId === TRACK_AUDIO) continue
-      if (frame.attempts >= MAX_NACK_ATTEMPTS) continue
-      if (now - frame.created < NACK_DELAY_MS) continue
-      if (frame.nackAt !== undefined && now - frame.nackAt < NACK_RETRY_MS) continue
-      const missing: number[] = []
-      for (let i = 0; i < frame.count && missing.length < 64; i++) {
-        if (!frame.chunks[i]) missing.push(i)
+    for (const perTrack of this.partialByTrack.values()) {
+      for (const frame of perTrack.values()) {
+        if (frame.trackId === TRACK_AUDIO) continue
+        if (frame.attempts >= MAX_NACK_ATTEMPTS) continue
+        if (now - frame.created < NACK_DELAY_MS) continue
+        if (frame.nackAt !== undefined && now - frame.nackAt < NACK_RETRY_MS) continue
+        const missing: number[] = []
+        for (let i = 0; i < frame.count && missing.length < 64; i++) {
+          if (!frame.chunks[i]) missing.push(i)
+        }
+        if (!missing.length) continue
+        frame.nackAt = now
+        frame.attempts++
+        out.push({ senderTag: frame.senderTag, trackId: frame.trackId, seq: frame.seq, missing })
+        if (out.length >= 4) return out
       }
-      if (!missing.length) continue
-      frame.nackAt = now
-      frame.attempts++
-      out.push({ senderTag: frame.senderTag, trackId: frame.trackId, seq: frame.seq, missing })
-      if (out.length >= 4) break
     }
     return out
   }
@@ -584,26 +660,32 @@ export class CallV4Receiver {
       }
     }
 
-    const fKey = frameKey(header.senderTag, header.trackId, uSeq)
-
-    let partial = this.partial.get(fKey)
+    let perTrack = this.partialByTrack.get(tKey)
+    let partial = perTrack?.get(uSeq)
     if (!partial) {
-      if (this.partial.size >= 48) this.partial.delete(this.partial.keys().next().value!)
+      while (this.partialCount >= MAX_PARTIAL) this.evictOldestPartial()
       partial = {
+        tKey,
         created: now,
         attempts: 0,
         senderTag: header.senderTag,
         trackId: header.trackId,
         flags: header.flags,
         keyEpoch: header.keyEpoch,
-        seq: header.seq,
+        seq: uSeq,
         timestampUs: header.timestampUs,
         count: header.fragCount,
         received: 0,
         bytes: 0,
         chunks: new Array(header.fragCount),
       }
-      this.partial.set(fKey, partial)
+      if (!perTrack) {
+        perTrack = new Map<number, PartialV4>()
+        this.partialByTrack.set(tKey, perTrack)
+      }
+      perTrack.set(uSeq, partial)
+      this.partialOrder.push(partial)
+      this.partialCount++
     }
     if (
       partial.count !== header.fragCount
@@ -617,7 +699,7 @@ export class CallV4Receiver {
     const chunk = packet.slice(HEADER_V4)
     partial.bytes += chunk.length
     if (partial.bytes > max) {
-      this.partial.delete(fKey)
+      this.deletePartial(partial)
       return null
     }
     partial.chunks[header.fragIndex] = chunk
@@ -630,7 +712,7 @@ export class CallV4Receiver {
       payload.set(part, offset)
       offset += part.length
     }
-    this.partial.delete(fKey)
+    this.deletePartial(partial)
     if (!this.deferReplayCommit) this.acceptVerified(partial, now)
     return {
       roomTag: this.roomTag,

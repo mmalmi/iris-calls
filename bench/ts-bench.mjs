@@ -240,6 +240,130 @@ async function sim20pInteractiveAnd50pStage() {
   return res
 }
 
+async function simVideoProductionRouting() {
+  // Measures ACTUAL production routing (listenerHelperForSender) for 16p interactive, 20p interactive,
+  // and 50p stage HD video (1.2 Mbps HD = 30fps x 5KB, 150 kbps low = 15fps x 1.25KB).
+  const runScenario = async (n, helpers, thumbnails, salt) => {
+    const room = `vid-${n}-${helpers}`
+    const roomTag = computeRoomTag(room)
+    const ids = await makeIdentities(n, salt)
+    const peers = ids.map(id => `02${toHex(id.publicKey).slice(2)}`)
+    const tags = peers.map(p => senderTagFromPeer(p))
+    const topo = new CallTopology(peers[0])
+    for (let i = 0; i < n; i++) {
+      topo.updateCapability({
+        peer: peers[i],
+        direct: true,
+        rttMs: 20,
+        uplinkKbps: i < helpers ? 50_000 : 4_000,
+        mobile: i >= helpers,
+        background: false,
+        maxFanout: i < helpers ? 24 : 0,
+      })
+    }
+    const helperOutBytes = new Map()
+    const helperOutPkts = new Map()
+    const forwarders = new Map()
+    for (let h = 0; h < helpers; h++) {
+      const hp = peers[h]
+      helperOutBytes.set(hp, 0)
+      helperOutPkts.set(hp, 0)
+      forwarders.set(hp, new CallForwarder({
+        roomTag,
+        sendDatagram: async (_dst, payload) => {
+          helperOutBytes.set(hp, helperOutBytes.get(hp) + payload.byteLength)
+          helperOutPkts.set(hp, helperOutPkts.get(hp) + 1)
+        },
+      }))
+    }
+    // Presenter is a leaf peer (peers[helpers]) for worst-case fanout; peers[helpers+1..+thumbnails] send low thumbs.
+    const presenterIdx = helpers
+    for (let v = 0; v < n; v++) {
+      const viewer = peers[v]
+      const byHelper = new Map()
+      const addSub = (hp, senderTag, track) => {
+        const list = byHelper.get(hp) ?? []
+        const existing = list.find(e => e.senderTag === senderTag)
+        if (existing) {
+          if (!existing.tracks.includes(track)) existing.tracks.push(track)
+        } else {
+          list.push({ senderTag, tracks: [track] })
+        }
+        byHelper.set(hp, list)
+      }
+      if (v !== presenterIdx) {
+        const hdRoute = topo.listenerHelperForTrack(peers[presenterIdx], tags[presenterIdx], TRACK_VIDEO_HIGH, viewer, 0)
+        if (hdRoute.mode === 'assisted' && hdRoute.primary) {
+          addSub(hdRoute.primary, tags[presenterIdx], TRACK_VIDEO_HIGH)
+        }
+      }
+      for (let t = 1; t <= thumbnails && presenterIdx + t < n; t++) {
+        const sIdx = presenterIdx + t
+        if (v === sIdx) continue
+        const lowRoute = topo.listenerHelperForTrack(peers[sIdx], tags[sIdx], TRACK_VIDEO_LOW, viewer, 0)
+        if (lowRoute.mode === 'assisted' && lowRoute.primary) {
+          addSub(lowRoute.primary, tags[sIdx], TRACK_VIDEO_LOW)
+        }
+      }
+      for (const [hp, entries] of byHelper) forwarders.get(hp).setSubscriptions(viewer, entries)
+    }
+
+    const ring = new SenderKeyRing(roomTag)
+    const ep = ring.rotateLocalEpoch()
+    const key = ring.localMediaKey()
+    const hdPlain = new Uint8Array(5000).fill(0x33)
+    const lowPlain = new Uint8Array(1250).fill(0x44)
+    let presenterUploadBytes = 0
+    const hdHelpers = [...forwarders.entries()].filter(([, f]) => f.upstreamTracks(tags[presenterIdx]).includes(TRACK_VIDEO_HIGH))
+
+    const t0 = performance.now()
+    for (let f = 0; f < 30; f++) {
+      const hdr = { roomTag, senderTag: tags[presenterIdx], trackId: TRACK_VIDEO_HIGH, flags: (f === 0 ? FLAG_KEYFRAME : 0) | FLAG_ENCRYPTED, keyEpoch: ep.epoch, seq: f + 1, timestampUs: f * 33_333 }
+      const pkts = encodeCallV4({ ...hdr, payload: sealCallV4Frame(key, hdr, hdPlain) })
+      for (const [, fwd] of hdHelpers) {
+        for (const pkt of pkts) {
+          presenterUploadBytes += pkt.byteLength
+          await fwd.ingestDatagram(peers[presenterIdx], pkt, f * 33)
+        }
+      }
+    }
+    for (let t = 1; t <= thumbnails && presenterIdx + t < n; t++) {
+      const sIdx = presenterIdx + t
+      const lowHelpers = [...forwarders.entries()].filter(([, f]) => f.upstreamTracks(tags[sIdx]).includes(TRACK_VIDEO_LOW))
+      for (let f = 0; f < 15; f++) {
+        const hdr = { roomTag, senderTag: tags[sIdx], trackId: TRACK_VIDEO_LOW, flags: (f === 0 ? FLAG_KEYFRAME : 0) | FLAG_ENCRYPTED, keyEpoch: ep.epoch, seq: f + 1, timestampUs: f * 66_666 }
+        const pkts = encodeCallV4({ ...hdr, payload: sealCallV4Frame(key, hdr, lowPlain) })
+        for (const [, fwd] of lowHelpers) {
+          for (const pkt of pkts) await fwd.ingestDatagram(peers[sIdx], pkt, f * 66)
+        }
+      }
+    }
+    const cpuMs = performance.now() - t0
+    for (const fwd of forwarders.values()) fwd.clear()
+
+    return {
+      hd_upload_helpers: hdHelpers.length,
+      presenter_upload_mbps: toMbps(presenterUploadBytes),
+      peak_helper_mbps: toMbps(Math.max(...helperOutBytes.values())),
+      peak_helper_pkts_s: Math.max(...helperOutPkts.values()),
+      sim_1s_cpu_ms: round(cpuMs),
+    }
+  }
+
+  const out = {
+    interactive_16p_1hd_8low_4helpers: await runScenario(16, 4, 8, 37),
+    interactive_20p_1hd_8low_4helpers: await runScenario(20, 4, 8, 41),
+    stage_50p_1hd_8helpers: await runScenario(50, 8, 0, 43),
+  }
+  assert.equal(out.interactive_16p_1hd_8low_4helpers.hd_upload_helpers, 3)
+  assert.ok(out.interactive_16p_1hd_8low_4helpers.peak_helper_mbps < 15.0)
+  assert.equal(out.interactive_20p_1hd_8low_4helpers.hd_upload_helpers, 4)
+  assert.ok(out.interactive_20p_1hd_8low_4helpers.peak_helper_mbps < 16.0)
+  assert.equal(out.stage_50p_1hd_8helpers.hd_upload_helpers, 4)
+  assert.ok(out.stage_50p_1hd_8helpers.peak_helper_mbps < 20.0)
+  return out
+}
+
 async function sim64p10Talkers() {
   const room = '64'.repeat(16)
   const roomTag = computeRoomTag(room)
@@ -690,6 +814,64 @@ async function microBenchmarks() {
   }
   const originCommit16Us = ((performance.now() - t0) * 1000) / COMMIT_ITERS
 
+  // 7. Video 5-fragment HD reassembly (2,000 frames = 10,000 fragments)
+  const vidRxPkts = Array.from({ length: 2000 }, (_, i) => encodeCallV4({
+    roomTag,
+    senderTag: aliceTag,
+    trackId: TRACK_VIDEO_HIGH,
+    flags: FLAG_ENCRYPTED | (i % 30 === 0 ? FLAG_KEYFRAME : 0),
+    keyEpoch: epoch,
+    seq: i + 1,
+    timestampUs: i * 33_333,
+    payload: new Uint8Array(5016).fill(i & 0xff),
+  }))
+  const warmVidRx = new CallV4Receiver(roomTag, true)
+  for (let i = 0; i < 100; i++) {
+    let f = null
+    for (const p of vidRxPkts[i]) f = warmVidRx.receive(p, i * 33)
+    if (f) warmVidRx.acceptVerified(f, i * 33)
+  }
+  const vidRx = new CallV4Receiver(roomTag, true)
+  t0 = performance.now()
+  for (let i = 0; i < vidRxPkts.length; i++) {
+    let f = null
+    for (const p of vidRxPkts[i]) f = vidRx.receive(p, i * 33)
+    if (!f || !vidRx.acceptVerified(f, i * 33)) throw new Error('vid rx failed')
+  }
+  const videoReassembly5FragUs = ((performance.now() - t0) * 1000) / vidRxPkts.length
+
+  // 8. Video forwarder ingest (5-fragment HD frame -> NACK cache + 16 subscribers) + NACK repair
+  let vidOutCount = 0
+  const vidFwd = new CallForwarder({
+    roomTag,
+    sendDatagram: async () => { vidOutCount++ },
+  })
+  for (const sub of subPeers) {
+    vidFwd.setSubscriptions(sub, [{ senderTag: aliceTag, tracks: [TRACK_VIDEO_HIGH] }])
+  }
+  for (let i = 0; i < 30; i++) {
+    for (const p of vidRxPkts[i]) await vidFwd.ingestDatagram(alicePeer, p, i * 33)
+  }
+  const VID_FWD_FRAMES = 300
+  t0 = performance.now()
+  for (let i = 0; i < VID_FWD_FRAMES; i++) {
+    const pkts = vidRxPkts[100 + i]
+    const now = (100 + i) * 33
+    for (const p of pkts) await vidFwd.ingestDatagram(alicePeer, p, now)
+  }
+  const videoForwarder5Frag16SubUs = ((performance.now() - t0) * 1000) / VID_FWD_FRAMES
+  const latestSeq = 100 + VID_FWD_FRAMES
+  const latestNow = (100 + VID_FWD_FRAMES - 1) * 33
+  const NACK_ITERS = 200
+  t0 = performance.now()
+  for (let i = 0; i < NACK_ITERS; i++) {
+    const sub = subPeers[i % subPeers.length]
+    const sent = await vidFwd.handleNack(sub, { senderTag: aliceTag, trackId: TRACK_VIDEO_HIGH, seq: latestSeq, missing: [1, 3] }, latestNow + 20)
+    if (sent !== 2) throw new Error(`expected 2 nack repairs, got ${sent}`)
+  }
+  const videoNack2FragUs = ((performance.now() - t0) * 1000) / NACK_ITERS
+  vidFwd.clear()
+
   return {
     sframe_seal_open_5kb_us: round(sframe5kbUs, 2),
     sframe_seal_open_60b_us: round(sframe60bUs, 2),
@@ -697,13 +879,17 @@ async function microBenchmarks() {
     forwarder_4spk_16sub_tick_us: round(forwarderTickUs, 2),
     topology_64p_560routes_us: round(topo64FullRoundUs, 1),
     origin_commit_16frames_us: round(originCommit16Us, 1),
-    forwarder_out_datagrams_sanity: outCount,
+    video_reassembly_5frag_us: round(videoReassembly5FragUs, 2),
+    video_forwarder_5frag_16sub_us: round(videoForwarder5Frag16SubUs, 2),
+    video_nack_2frag_us: round(videoNack2FragUs, 2),
+    forwarder_out_datagrams_sanity: outCount + vidOutCount,
   }
 }
 
 const report = {
   runtime: `node ${process.version}`,
   sim_20p_and_50p_stage: await sim20pInteractiveAnd50pStage(),
+  sim_video_production_routing: await simVideoProductionRouting(),
   sim_64p_10_talkers: await sim64p10Talkers(),
   sim_failover: simFailover(),
   micro_us: await microBenchmarks(),

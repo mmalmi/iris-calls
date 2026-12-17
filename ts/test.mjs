@@ -16,6 +16,7 @@ import {
   FLAG_DISCARDABLE,
   FLAG_ENCRYPTED,
   FLAG_KEYFRAME,
+  HIGH_BITRATE_TARGET_FANOUT,
   LAYER_PROFILES,
   OriginCommitSigner,
   OriginCommitVerifier,
@@ -50,6 +51,7 @@ import {
   peekCallV4Header,
   quantizeEnergyByte,
   quantizeRttMs,
+  routeOptionsForTrack,
   sealCallV4Frame,
   senderTagFromPeer,
   unwrapSenderKey,
@@ -821,4 +823,49 @@ test('CallOpus PLC concealment & DTX suppression, CallAdaptation backoff/recover
   const ct2 = sealCallV4Frame(ringA.localMediaKey(), hdr2, new Uint8Array([1, 2, 3, 4]))
   assert.equal(ringRemoved.remoteMediaKey(senderTag, ep2.epoch, 1000), undefined)
   assert.equal(openCallV4Frame(ringRemoved.remoteMediaKey(senderTag, ep1.epoch, 1000), hdr2, ct2), null)
+})
+
+test('Track-aware sharding splits HD video and screen across 3 helpers in a 16-peer room while keeping audio consolidated', () => {
+  assert.equal(HIGH_BITRATE_TARGET_FANOUT, 5)
+  assert.equal(routeOptionsForTrack(TRACK_AUDIO).targetFanout, undefined)
+  assert.equal(routeOptionsForTrack(TRACK_VIDEO_LOW).targetFanout, undefined)
+  assert.equal(routeOptionsForTrack(TRACK_VIDEO_HIGH).targetFanout, 5)
+  assert.equal(routeOptionsForTrack(TRACK_SCREEN).targetFanout, 5)
+
+  const peers = Array.from({ length: 16 }, (_, i) => `02${(i + 1).toString(16).padStart(8, '0').padEnd(64, '0')}`)
+  const tags = peers.map(p => senderTagFromPeer(p))
+  const topo = new CallTopology(peers[15])
+  for (let i = 0; i < 16; i++) {
+    topo.updateCapability({
+      peer: peers[i],
+      direct: true,
+      rttMs: 20,
+      uplinkKbps: i < 4 ? 30_000 : 4_000,
+      mobile: i >= 4,
+      background: false,
+      maxFanout: i < 4 ? 16 : 0,
+    })
+  }
+  const audioUploads = topo.senderUploadHelpersForTrack(peers[5], tags[5], TRACK_AUDIO, 0)
+  const lowUploads = topo.senderUploadHelpersForTrack(peers[5], tags[5], TRACK_VIDEO_LOW, 0)
+  const highUploads = topo.senderUploadHelpersForTrack(peers[5], tags[5], TRACK_VIDEO_HIGH, 0)
+  const screenUploads = topo.senderUploadHelpersForTrack(peers[5], tags[5], TRACK_SCREEN, 0)
+
+  assert.equal(audioUploads.length, 1)
+  assert.deepEqual(lowUploads, audioUploads)
+  assert.equal(highUploads.length, 3)
+  assert.deepEqual(screenUploads, highUploads)
+  // Audio helper is always a prefix of HD upload helpers -> zero unnecessary extra links when listener prefers it.
+  assert.equal(highUploads[0], audioUploads[0])
+
+  const hdHelpersUsed = new Set()
+  for (let l = 4; l < 16; l++) {
+    if (l === 5) continue
+    const r = topo.listenerHelperForTrack(peers[5], tags[5], TRACK_VIDEO_HIGH, peers[l], 0)
+    assert.equal(r.mode, 'assisted')
+    assert.ok(r.primary && highUploads.includes(r.primary))
+    assert.ok(r.standby && highUploads.includes(r.standby) && r.standby !== r.primary)
+    hdHelpersUsed.add(r.primary)
+  }
+  assert.ok(hdHelpersUsed.size >= 2, `expected HD viewers spread across multiple helpers, got ${hdHelpersUsed.size}`)
 })

@@ -378,6 +378,16 @@ impl GroupCallSession {
         )
     }
 
+    pub fn sender_upload_helpers_for_track(&self, track_id: u8, now_ms: u64) -> Vec<String> {
+        self.topology.sender_upload_helpers_for_track(
+            &self.config.local_peer,
+            self.local_sender_tag,
+            track_id,
+            now_ms,
+            self.config.route_options,
+        )
+    }
+
     pub fn listener_route_for(&self, sender_peer: &str, now_ms: u64) -> SenderHelperRoute {
         let Some(tag) = sender_tag_from_peer(sender_peer) else {
             return SenderHelperRoute {
@@ -700,7 +710,7 @@ impl GroupCallSession {
 
         match health.mode {
             CallHealthMode::Assisted => {
-                let helpers = self.sender_upload_helpers(now_ms);
+                let helpers = self.sender_upload_helpers_for_track(track_id, now_ms);
                 // Ensure every member has our current sender key (via direct or blind helper relay).
                 out.extend(self.ensure_sender_keys_for_all_members(&helpers, now_ms));
                 for helper in helpers {

@@ -7,6 +7,10 @@ const UNHEALTHY_COOLDOWN_MS: u64 = 15_000;
 const MESH_MAX_PEERS: usize = 4;
 const OVERLOAD_PENALTY: i64 = 10_000_000;
 
+/// Target max viewers per helper for high-bitrate video (`TRACK_VIDEO_HIGH`) and screen share (`TRACK_SCREEN`).
+/// Shards HD/screen across 2..4 helpers in 6..20-person rooms so a single desktop helper never absorbs 20+ Mbps alone.
+pub const HIGH_BITRATE_TARGET_FANOUT: usize = 5;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum CallTopologyMode {
@@ -50,6 +54,21 @@ impl Default for ListenerRouteOptions {
             max_helpers_per_sender: 4,
             max_pool: 8,
         }
+    }
+}
+
+/// Returns track-aware routing options: tightens `target_fanout` to `HIGH_BITRATE_TARGET_FANOUT` (5)
+/// for high-bitrate tracks (`TRACK_VIDEO_HIGH = 3`, `TRACK_SCREEN = 4`) while preserving `base`
+/// for audio and low-bitrate thumbnails so audio retains maximal `IC4B` bundling.
+#[inline]
+pub fn route_options_for_track(track_id: u8, base: ListenerRouteOptions) -> ListenerRouteOptions {
+    if track_id == 3 || track_id == 4 {
+        ListenerRouteOptions {
+            target_fanout: base.target_fanout.min(HIGH_BITRATE_TARGET_FANOUT).max(2),
+            ..base
+        }
+    } else {
+        base
     }
 }
 
@@ -654,5 +673,60 @@ impl CallTopology {
             primary: primary.map(str::to_string),
             standby: standby.map(str::to_string),
         }
+    }
+
+    /// Track-aware upload helper set (`route_options_for_track` tightens fanout for HD video & screen).
+    pub fn sender_upload_helpers_for_track(
+        &self,
+        sender_peer: &str,
+        sender_tag: u32,
+        track_id: u8,
+        now_ms: u64,
+        base_options: ListenerRouteOptions,
+    ) -> Vec<String> {
+        self.sender_upload_helpers(
+            sender_peer,
+            sender_tag,
+            now_ms,
+            route_options_for_track(track_id, base_options),
+        )
+    }
+
+    /// Track-aware listener helper route (`route_options_for_track` tightens fanout for HD video & screen).
+    pub fn listener_helper_for_track(
+        &self,
+        sender_peer: &str,
+        sender_tag: u32,
+        track_id: u8,
+        listener_peer: &str,
+        now_ms: u64,
+        base_options: ListenerRouteOptions,
+    ) -> SenderHelperRoute {
+        self.listener_helper_for_sender(
+            sender_peer,
+            sender_tag,
+            listener_peer,
+            now_ms,
+            route_options_for_track(track_id, base_options),
+        )
+    }
+
+    /// Hot-path track-aware listener helper route reusing a precomputed `eligible_helpers(now_ms)` slice.
+    pub fn listener_helper_for_track_with_eligible(
+        &self,
+        eligible: &[String],
+        sender_peer: &str,
+        sender_tag: u32,
+        track_id: u8,
+        listener_peer: &str,
+        base_options: ListenerRouteOptions,
+    ) -> SenderHelperRoute {
+        self.listener_helper_for_sender_with_eligible(
+            eligible,
+            sender_peer,
+            sender_tag,
+            listener_peer,
+            route_options_for_track(track_id, base_options),
+        )
     }
 }

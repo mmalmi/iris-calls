@@ -47,6 +47,27 @@ const MESH_MAX_PEERS = 4
 const OVERLOAD_PENALTY = 10_000_000
 
 /**
+ * Target max viewers per helper for high-bitrate video (`TRACK_VIDEO_HIGH`) and screen share (`TRACK_SCREEN`).
+ * Shards HD/screen across 2..4 helpers in 6..20-person rooms so a single desktop helper never absorbs 20+ Mbps alone.
+ */
+export const HIGH_BITRATE_TARGET_FANOUT = 5
+
+/**
+ * Returns track-aware routing options: tightens `targetFanout` to `HIGH_BITRATE_TARGET_FANOUT` (5)
+ * for high-bitrate tracks (`TRACK_VIDEO_HIGH = 3`, `TRACK_SCREEN = 4`) while preserving `base`
+ * for audio and low-bitrate thumbnails so audio retains maximal `IC4B` bundling.
+ */
+export function routeOptionsForTrack(trackId: number, base: ListenerRouteOptions = {}): ListenerRouteOptions {
+  if (trackId === 3 || trackId === 4) {
+    return {
+      ...base,
+      targetFanout: Math.max(2, Math.min(base.targetFanout ?? 16, HIGH_BITRATE_TARGET_FANOUT)),
+    }
+  }
+  return base
+}
+
+/**
  * Quantizes RTT into coarse shared tiers so all peers in a large room feed identical
  * capability scores into CallTopology and converge on the exact same helper pool.
  */
@@ -477,6 +498,53 @@ export class CallTopology {
       senderTag,
       listenerPeer,
       options,
+    )
+  }
+
+  /** Track-aware upload helper set (`routeOptionsForTrack` tightens fanout for HD video & screen). */
+  senderUploadHelpersForTrack(
+    senderPeer: string,
+    senderTag: number,
+    trackId: number,
+    now = performance.now(),
+    baseOptions: ListenerRouteOptions = {},
+  ): string[] {
+    return this.senderUploadHelpers(senderPeer, senderTag, now, routeOptionsForTrack(trackId, baseOptions))
+  }
+
+  /** Track-aware listener helper route (`routeOptionsForTrack` tightens fanout for HD video & screen). */
+  listenerHelperForTrack(
+    senderPeer: string,
+    senderTag: number,
+    trackId: number,
+    listenerPeer: string,
+    now = performance.now(),
+    baseOptions: ListenerRouteOptions = {},
+  ): SenderHelperRoute {
+    return this.listenerHelperForSender(
+      senderPeer,
+      senderTag,
+      listenerPeer,
+      now,
+      routeOptionsForTrack(trackId, baseOptions),
+    )
+  }
+
+  /** Hot-path track-aware listener helper route reusing a precomputed eligible helper slice. */
+  listenerHelperForTrackWithEligible(
+    eligible: readonly string[],
+    senderPeer: string,
+    senderTag: number,
+    trackId: number,
+    listenerPeer: string,
+    baseOptions: ListenerRouteOptions = {},
+  ): SenderHelperRoute {
+    return this.listenerHelperForSenderWithEligible(
+      eligible,
+      senderPeer,
+      senderTag,
+      listenerPeer,
+      routeOptionsForTrack(trackId, baseOptions),
     )
   }
 

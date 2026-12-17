@@ -6,6 +6,11 @@ impl GroupCallSession {
         for h in self.sender_upload_helpers(now_ms) {
             helpers.insert(h);
         }
+        if self.last_demand.want_high || self.last_demand.want_screen {
+            for h in self.sender_upload_helpers_for_track(TRACK_VIDEO_HIGH, now_ms) {
+                helpers.insert(h);
+            }
+        }
         if let Some(c) = self.commit_helper(now_ms) {
             helpers.insert(c);
         }
@@ -20,6 +25,19 @@ impl GroupCallSession {
             );
             if let Some(p) = route.primary {
                 helpers.insert(p);
+            }
+            if member.video_enabled || member.screen_sharing {
+                let hd_route = self.topology.listener_helper_for_track_with_eligible(
+                    &eligible,
+                    peer,
+                    member.sender_tag,
+                    TRACK_VIDEO_HIGH,
+                    &self.config.local_peer,
+                    self.config.route_options,
+                );
+                if let Some(p) = hd_route.primary {
+                    helpers.insert(p);
+                }
             }
         }
         helpers
@@ -78,20 +96,72 @@ impl GroupCallSession {
             let Some(sender_tag) = self.members.get(&peer).map(|m| m.sender_tag) else {
                 continue;
             };
-            let route = self.topology.listener_helper_for_sender_with_eligible(
-                &eligible,
-                &peer,
-                sender_tag,
-                &self.config.local_peer,
-                self.config.route_options,
-            );
-            if let Some(primary) = route.primary {
-                next_helper
-                    .entry(primary)
-                    .or_default()
-                    .push((sender_tag, tracks));
-            } else {
-                next_direct.insert(peer, tracks);
+            let mut base_tracks = Vec::new();
+            let mut high_tracks = Vec::new();
+            for t in tracks {
+                if t == TRACK_VIDEO_HIGH || t == TRACK_SCREEN {
+                    high_tracks.push(t);
+                } else {
+                    base_tracks.push(t);
+                }
+            }
+            let mut push_helper = |helper: String, tag: u32, add: Vec<u8>| {
+                if add.is_empty() {
+                    return;
+                }
+                let list = next_helper.entry(helper).or_default();
+                if let Some((_, existing)) = list.iter_mut().find(|(t, _)| *t == tag) {
+                    for tr in add {
+                        if !existing.contains(&tr) {
+                            existing.push(tr);
+                        }
+                    }
+                    existing.sort_unstable();
+                } else {
+                    list.push((tag, add));
+                }
+            };
+            let mut push_direct = |p: &str, add: Vec<u8>| {
+                if add.is_empty() {
+                    return;
+                }
+                let entry = next_direct.entry(p.to_string()).or_default();
+                for tr in add {
+                    if !entry.contains(&tr) {
+                        entry.push(tr);
+                    }
+                }
+                entry.sort_unstable();
+            };
+
+            if !base_tracks.is_empty() {
+                let route = self.topology.listener_helper_for_sender_with_eligible(
+                    &eligible,
+                    &peer,
+                    sender_tag,
+                    &self.config.local_peer,
+                    self.config.route_options,
+                );
+                if let Some(primary) = route.primary {
+                    push_helper(primary, sender_tag, base_tracks);
+                } else {
+                    push_direct(&peer, base_tracks);
+                }
+            }
+            if !high_tracks.is_empty() {
+                let hd_route = self.topology.listener_helper_for_track_with_eligible(
+                    &eligible,
+                    &peer,
+                    sender_tag,
+                    TRACK_VIDEO_HIGH,
+                    &self.config.local_peer,
+                    self.config.route_options,
+                );
+                if let Some(primary) = hd_route.primary {
+                    push_helper(primary, sender_tag, high_tracks);
+                } else {
+                    push_direct(&peer, high_tracks);
+                }
             }
         }
 

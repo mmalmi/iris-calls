@@ -726,3 +726,106 @@ fn origin_commit_flush_binary_verifies_identically() {
     let res = verifier.verify_commit(&decoded);
     assert!(res.ok && res.verified == 8 && res.forged == 0);
 }
+
+#[test]
+fn track_aware_sharding_splits_hd_video_and_shared_forwarder_zero_copy() {
+    use super::topology::{route_options_for_track, CallTopologyMode, HIGH_BITRATE_TARGET_FANOUT};
+    use super::wire::{TRACK_SCREEN, TRACK_VIDEO_LOW};
+
+    let base = ListenerRouteOptions::default();
+    assert_eq!(HIGH_BITRATE_TARGET_FANOUT, 5);
+    assert_eq!(route_options_for_track(TRACK_AUDIO, base).target_fanout, 16);
+    assert_eq!(route_options_for_track(TRACK_VIDEO_LOW, base).target_fanout, 16);
+    assert_eq!(route_options_for_track(TRACK_VIDEO_HIGH, base).target_fanout, 5);
+    assert_eq!(route_options_for_track(TRACK_SCREEN, base).target_fanout, 5);
+
+    let peers: Vec<String> = (0..16)
+        .map(|i| format!("02{:08x}{}", i + 1, "0".repeat(56)))
+        .collect();
+    let tags: Vec<u32> = peers
+        .iter()
+        .map(|p| sender_tag_from_peer(p).unwrap())
+        .collect();
+    let mut topo = CallTopology::new(peers[15].clone());
+    for i in 0..16 {
+        topo.update_capability(PeerCapability {
+            peer: peers[i].clone(),
+            direct: true,
+            rtt_ms: 20,
+            uplink_kbps: if i < 4 { 30_000 } else { 4_000 },
+            mobile: i >= 4,
+            background: false,
+            max_fanout: if i < 4 { 16 } else { 0 },
+            overloaded: false,
+        });
+    }
+    let audio_up = topo.sender_upload_helpers_for_track(&peers[5], tags[5], TRACK_AUDIO, 0, base);
+    let high_up =
+        topo.sender_upload_helpers_for_track(&peers[5], tags[5], TRACK_VIDEO_HIGH, 0, base);
+    let screen_up =
+        topo.sender_upload_helpers_for_track(&peers[5], tags[5], TRACK_SCREEN, 0, base);
+    assert_eq!(audio_up.len(), 1);
+    assert_eq!(high_up.len(), 3);
+    assert_eq!(screen_up, high_up);
+    assert_eq!(high_up[0], audio_up[0]);
+
+    let mut used = BTreeSet::new();
+    for l in 4..16 {
+        if l == 5 {
+            continue;
+        }
+        let r = topo.listener_helper_for_track(&peers[5], tags[5], TRACK_VIDEO_HIGH, &peers[l], 0, base);
+        assert_eq!(r.mode, CallTopologyMode::Assisted);
+        let p = r.primary.unwrap();
+        let s = r.standby.unwrap();
+        assert!(high_up.contains(&p) && high_up.contains(&s) && p != s);
+        used.insert(p);
+    }
+    assert!(used.len() >= 2);
+
+    // Verify zero-copy ingest_datagram_shared shares the exact same Arc<[u8]> across subscribers & NACK cache.
+    let room_tag = compute_room_tag("shared-video-fwd");
+    let mut fwd = CallForwarder::new(room_tag);
+    fwd.set_subscriptions(
+        &peers[6],
+        &[ForwarderSubscriptionEntry {
+            sender_tag: tags[5],
+            tracks: vec![TRACK_VIDEO_HIGH],
+        }],
+    );
+    fwd.set_subscriptions(
+        &peers[7],
+        &[ForwarderSubscriptionEntry {
+            sender_tag: tags[5],
+            tracks: vec![TRACK_VIDEO_HIGH],
+        }],
+    );
+    let pkts = encode_frame(&CallV4Frame {
+        header: CallV4Header {
+            room_tag,
+            sender_tag: tags[5],
+            track_id: TRACK_VIDEO_HIGH,
+            flags: FLAG_ENCRYPTED | FLAG_KEYFRAME,
+            key_epoch: 1,
+            seq: 1,
+            timestamp_us: 33_333,
+        },
+        payload: vec![0x55u8; 2500],
+    });
+    let now = Instant::now();
+    let decisions = fwd.ingest_datagram_shared(&peers[5], &pkts[0], now, |_| 0);
+    assert_eq!(decisions.len(), 2);
+    assert!(std::sync::Arc::ptr_eq(&decisions[0].packet, &decisions[1].packet));
+    let repaired = fwd.resolve_nack(
+        &peers[6],
+        &CallV4Nack {
+            sender_tag: tags[5],
+            track_id: TRACK_VIDEO_HIGH,
+            seq: 1,
+            missing: vec![0],
+        },
+        now,
+    );
+    assert_eq!(repaired.len(), 1);
+    assert_eq!(repaired[0], pkts[0]);
+}

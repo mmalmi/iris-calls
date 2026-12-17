@@ -55,12 +55,23 @@ pub struct ForwarderDecision {
     pub priority_audio: bool,
 }
 
+/// Zero-copy shared-buffer variant of `ForwarderDecision` returned by `ingest_datagram_shared`.
+/// Multiple downstream subscribers and the local NACK cache share a single `Arc<[u8]>` allocation.
+#[derive(Clone, Debug)]
+pub struct ForwarderSharedDecision {
+    pub dst: String,
+    pub packet: Arc<[u8]>,
+    pub priority_audio: bool,
+}
+
 type CacheKey = (u32, u8, u32, u16);
 
 struct CachedDatagram {
     created_at: Instant,
-    payload: Vec<u8>,
+    payload: Arc<[u8]>,
 }
+
+const CACHE_PRUNE_INTERVAL: Duration = Duration::from_millis(25);
 
 struct NackWindow {
     window_start: Instant,
@@ -181,6 +192,7 @@ pub struct CallForwarder {
     cache: BTreeMap<CacheKey, CachedDatagram>,
     cache_order: VecDeque<CacheKey>,
     cache_bytes: usize,
+    last_cache_prune: Option<Instant>,
 
     last_keyframe_at: BTreeMap<(u32, u8), Instant>,
     nack_windows: BTreeMap<String, NackWindow>,
@@ -211,6 +223,7 @@ impl CallForwarder {
             cache: BTreeMap::new(),
             cache_order: VecDeque::new(),
             cache_bytes: 0,
+            last_cache_prune: None,
             last_keyframe_at: BTreeMap::new(),
             nack_windows: BTreeMap::new(),
             stats: CallForwarderStats::default(),
@@ -432,6 +445,7 @@ impl CallForwarder {
     }
 
     fn prune_cache(&mut self, now: Instant) {
+        self.last_cache_prune = Some(now);
         while let Some(&front) = self.cache_order.front() {
             let expired = self
                 .cache
@@ -455,21 +469,24 @@ impl CallForwarder {
         }
     }
 
-    fn remember_packet(&mut self, key: CacheKey, payload: &[u8], now: Instant) {
-        self.prune_cache(now);
-        if self.cache.contains_key(&key) {
-            return;
-        }
-        self.cache_bytes += payload.len();
-        self.cache.insert(
-            key,
-            CachedDatagram {
+    fn remember_packet_shared(&mut self, key: CacheKey, payload: Arc<[u8]>, now: Instant) {
+        use std::collections::btree_map::Entry;
+        if let Entry::Vacant(slot) = self.cache.entry(key) {
+            self.cache_bytes += payload.len();
+            slot.insert(CachedDatagram {
                 created_at: now,
-                payload: payload.to_vec(),
-            },
-        );
-        self.cache_order.push_back(key);
-        self.prune_cache(now);
+                payload,
+            });
+            self.cache_order.push_back(key);
+        }
+        if self.cache.len() > self.max_cache_packets
+            || self.cache_bytes > self.max_cache_bytes
+            || self.last_cache_prune.is_none_or(|t| {
+                now < t || now.saturating_duration_since(t) >= CACHE_PRUNE_INTERVAL
+            })
+        {
+            self.prune_cache(now);
+        }
     }
 
     /// Coalesces downstream keyframe storms into bounded upstream PLIs (500ms cooldown).
@@ -503,7 +520,11 @@ impl CallForwarder {
         nack: &CallV4Nack,
         now: Instant,
     ) -> Vec<Vec<u8>> {
-        self.prune_cache(now);
+        if self.last_cache_prune.is_none_or(|t| {
+            now < t || now.saturating_duration_since(t) >= CACHE_PRUNE_INTERVAL
+        }) {
+            self.prune_cache(now);
+        }
         let subscribed = self
             .routes
             .get(&(nack.sender_tag, nack.track_id))
@@ -511,47 +532,66 @@ impl CallForwarder {
         if !subscribed {
             return Vec::new();
         }
-        let window = self
-            .nack_windows
-            .entry(subscriber_peer.to_string())
-            .or_insert(NackWindow {
-                window_start: now,
-                count: 0,
-            });
+        let window = if let Some(w) = self.nack_windows.get_mut(subscriber_peer) {
+            w
+        } else {
+            self.nack_windows
+                .entry(subscriber_peer.to_string())
+                .or_insert(NackWindow {
+                    window_start: now,
+                    count: 0,
+                })
+        };
         if now.saturating_duration_since(window.window_start) >= Duration::from_secs(1) {
             window.window_start = now;
             window.count = 0;
         }
-        let mut seen = BTreeSet::new();
-        let mut out = Vec::new();
+        let mut seen_small = [0u16; 8];
+        let mut seen_small_len = 0usize;
+        let mut seen_large: Option<BTreeSet<u16>> = None;
+        let mut out = Vec::with_capacity(nack.missing.len().min(MAX_NACK_MISSING_PER_PACKET));
         for &frag in nack.missing.iter().take(MAX_NACK_MISSING_PER_PACKET) {
             if window.count >= MAX_NACK_PACKETS_PER_SEC {
                 break;
             }
-            if !seen.insert(frag) {
+            if let Some(ref mut set) = seen_large {
+                if !set.insert(frag) {
+                    continue;
+                }
+            } else if seen_small[..seen_small_len].contains(&frag) {
                 continue;
+            } else if seen_small_len < seen_small.len() {
+                seen_small[seen_small_len] = frag;
+                seen_small_len += 1;
+            } else {
+                let mut set: BTreeSet<u16> = seen_small.iter().copied().collect();
+                set.insert(frag);
+                seen_large = Some(set);
             }
             window.count += 1;
             let key = (nack.sender_tag, nack.track_id, nack.seq, frag);
             if let Some(cached) = self.cache.get(&key) {
+                if now.saturating_duration_since(cached.created_at) > self.cache_ttl {
+                    continue;
+                }
                 self.stats.nacks_served_locally += 1;
                 self.stats.out_packets += 1;
                 self.stats.out_bytes += cached.payload.len() as u64;
-                out.push(cached.payload.clone());
+                out.push(cached.payload.to_vec());
             }
         }
         out
     }
 
-    /// Zero-key blind packet routing with depth-2 sender verification, encryption check,
-    /// audio priority, and discardable-frame AQM.
-    pub fn ingest_datagram<F>(
+    /// Zero-copy shared-buffer blind packet routing: allocates the datagram once (`Arc<[u8]>`)
+    /// and shares it across both the local NACK cache and all downstream subscribers.
+    pub fn ingest_datagram_shared<F>(
         &mut self,
         from_peer: &str,
         packet: &[u8],
         now: Instant,
         mut queue_depth: F,
-    ) -> Vec<ForwarderDecision>
+    ) -> Vec<ForwarderSharedDecision>
     where
         F: FnMut(&str) -> usize,
     {
@@ -569,19 +609,23 @@ impl CallForwarder {
         self.stats.in_packets += 1;
         self.stats.in_bytes += packet.len() as u64;
 
-        if h.track_id != TRACK_AUDIO {
-            self.remember_packet(
+        let is_audio = h.track_id == TRACK_AUDIO;
+        let mut shared_pkt: Option<Arc<[u8]>> = None;
+        if !is_audio {
+            let shared = Arc::<[u8]>::from(packet);
+            self.remember_packet_shared(
                 (h.sender_tag, h.track_id, h.seq, parsed.frag_index),
-                packet,
+                Arc::clone(&shared),
                 now,
             );
+            shared_pkt = Some(shared);
         }
 
-        let is_audio = h.track_id == TRACK_AUDIO;
         let route_key = (h.sender_tag, h.track_id);
-        if self.routes.get(&route_key).is_none_or(BTreeSet::is_empty) {
-            return Vec::new();
-        }
+        let sub_count = match self.routes.get(&route_key) {
+            Some(set) if !set.is_empty() => set.len(),
+            _ => return Vec::new(),
+        };
         if is_audio && !self.allow_audio_speaker(h.sender_tag, now) {
             return Vec::new();
         }
@@ -594,8 +638,11 @@ impl CallForwarder {
         let Some(subs) = self.routes.get(&route_key) else {
             return Vec::new();
         };
-        let mut decisions = Vec::new();
-        let mut shared_audio: Option<Arc<[u8]>> = None;
+        let mut decisions = if is_audio {
+            Vec::new()
+        } else {
+            Vec::with_capacity(sub_count)
+        };
         for dst in subs {
             if dst == from_peer {
                 continue;
@@ -613,7 +660,7 @@ impl CallForwarder {
                         self.audio_bundles.entry(dst.clone()).or_default()
                     };
                     if q.len() < max_audio_queue {
-                        let pkt = shared_audio
+                        let pkt = shared_pkt
                             .get_or_insert_with(|| Arc::from(packet))
                             .clone();
                         q.push(pkt);
@@ -636,12 +683,37 @@ impl CallForwarder {
                 }
             }
             self.rate.record_out(&mut self.stats, packet.len(), now);
-            decisions.push(ForwarderDecision {
+            let pkt = shared_pkt
+                .get_or_insert_with(|| Arc::from(packet))
+                .clone();
+            decisions.push(ForwarderSharedDecision {
                 dst: dst.clone(),
-                packet: packet.to_vec(),
+                packet: pkt,
                 priority_audio: is_audio,
             });
         }
         decisions
+    }
+
+    /// Zero-key blind packet routing with depth-2 sender verification, encryption check,
+    /// audio priority, and discardable-frame AQM.
+    pub fn ingest_datagram<F>(
+        &mut self,
+        from_peer: &str,
+        packet: &[u8],
+        now: Instant,
+        queue_depth: F,
+    ) -> Vec<ForwarderDecision>
+    where
+        F: FnMut(&str) -> usize,
+    {
+        self.ingest_datagram_shared(from_peer, packet, now, queue_depth)
+            .into_iter()
+            .map(|d| ForwarderDecision {
+                dst: d.dst,
+                packet: d.packet.to_vec(),
+                priority_audio: d.priority_audio,
+            })
+            .collect()
     }
 }
