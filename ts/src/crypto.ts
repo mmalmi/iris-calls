@@ -16,6 +16,7 @@ import { buildCallV4Aad, isValidTrackId, roomTagsEqual, type CallV4Header, type 
 const encoder = new TextEncoder()
 const MEDIA_KEY_INFO = encoder.encode('iris-call-v4-media-key')
 const KEY_WRAP_INFO = encoder.encode('iris-call-v4-key-wrap')
+const ORIGIN_COMMIT_PREFIX = encoder.encode('iris-call-v4-origin-commit:')
 
 function isValidEpoch(epoch: number): boolean {
   return Number.isInteger(epoch) && epoch >= 1 && epoch <= 0xffff
@@ -213,29 +214,22 @@ export interface OriginCommitMessage {
 
 function frameDigest16Hex(header: CallV4Header, ciphertext: Uint8Array): string {
   const aad = buildCallV4Aad(header)
-  const buf = new Uint8Array(aad.length + ciphertext.length)
-  buf.set(aad, 0)
-  buf.set(ciphertext, aad.length)
-  return toHex(sha256(buf).subarray(0, 16))
+  const h = sha256.create()
+  h.update(aad)
+  h.update(ciphertext)
+  return toHex(h.digest().subarray(0, 16))
 }
 
 function commitDigest(roomTag: Uint8Array, senderTag: number, entries: OriginCommitEntry[]): Uint8Array {
-  const parts: Uint8Array[] = [
-    encoder.encode('iris-call-v4-origin-commit:'),
-    roomTag,
-    encoder.encode(`:${senderTag >>> 0}:`),
-  ]
-  for (const e of entries) {
-    parts.push(encoder.encode(`${e.trackId}:${e.keyEpoch}:${e.seq}:${e.hashHex};`))
+  const h = sha256.create()
+  h.update(ORIGIN_COMMIT_PREFIX)
+  h.update(roomTag)
+  h.update(encoder.encode(`:${senderTag >>> 0}:`))
+  for (let i = 0; i < entries.length; i++) {
+    const e = entries[i]
+    h.update(encoder.encode(`${e.trackId}:${e.keyEpoch}:${e.seq}:${e.hashHex};`))
   }
-  const total = parts.reduce((n, p) => n + p.length, 0)
-  const joined = new Uint8Array(total)
-  let offset = 0
-  for (const p of parts) {
-    joined.set(p, offset)
-    offset += p.length
-  }
-  return sha256(joined)
+  return h.digest()
 }
 
 /**

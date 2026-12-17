@@ -21,6 +21,8 @@ run('Rust unit, session, and v4.0/v4.1 vector parity tests (debug)', 'cargo', ['
 run('Rust optimized ChaCha20-Poly1305 throughput & test suite (release)', 'cargo', ['test', '--release'])
 run('TypeScript frozen install & build/test (with v4.0/v4.1 vector parity)', 'pnpm', ['--dir', 'ts', 'install', '--frozen-lockfile'])
 run('TypeScript test suite', 'pnpm', ['--dir', 'ts', 'test'])
+run('TypeScript call simulations & benchmarks', 'pnpm', ['--dir', 'ts', 'bench'])
+run('Rust release call simulations & benchmarks', 'cargo', ['run', '--release', '--example', 'bench_calls'])
 run('Live bidirectional Rust <-> TypeScript interop gate', 'node', ['scripts/test-interop.mjs'])
 run('Cargo package verification (crates.io dry-run)', 'cargo', ['package', '--allow-dirty'])
 

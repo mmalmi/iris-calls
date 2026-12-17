@@ -109,13 +109,45 @@ fn score_capability(cap: &PeerCapability) -> i64 {
     uplink_score + fanout_score - latency_penalty - overload_penalty
 }
 
-/// FNV-1a + Murmur3 fmix32 finalizer over UTF-16 code units (identical to TS `stableHash` for ASCII/hex strings).
-pub fn stable_hash(value: &str) -> u32 {
-    let mut h: u32 = 2166136261;
-    for unit in value.encode_utf16() {
+/// FNV-1a + Murmur3 fmix32 finalizer over UTF-16 code units (identical to TS `stableHash`).
+#[inline]
+fn fnv1a_update_ascii(mut h: u32, bytes: &[u8]) -> u32 {
+    for &b in bytes {
+        h ^= u32::from(b);
+        h = h.wrapping_mul(16777619);
+    }
+    h
+}
+
+#[inline]
+fn fnv1a_update_str(mut h: u32, s: &str) -> u32 {
+    if s.is_ascii() {
+        return fnv1a_update_ascii(h, s.as_bytes());
+    }
+    for unit in s.encode_utf16() {
         h ^= u32::from(unit);
         h = h.wrapping_mul(16777619);
     }
+    h
+}
+
+#[inline]
+fn fnv1a_update_u32_decimal(h: u32, mut v: u32) -> u32 {
+    let mut buf = [0u8; 10];
+    let mut i = 10;
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (v % 10) as u8;
+        v /= 10;
+        if v == 0 {
+            break;
+        }
+    }
+    fnv1a_update_ascii(h, &buf[i..])
+}
+
+#[inline]
+fn fmix32(mut h: u32) -> u32 {
     h ^= h >> 16;
     h = h.wrapping_mul(0x85ebca6b);
     h ^= h >> 13;
@@ -124,9 +156,37 @@ pub fn stable_hash(value: &str) -> u32 {
     h
 }
 
+pub fn stable_hash(value: &str) -> u32 {
+    fmix32(fnv1a_update_str(2166136261, value))
+}
+
+#[inline]
+fn stable_hash_tag_peer(tag: u32, peer: &str) -> u32 {
+    let mut h = 2166136261u32;
+    h = fnv1a_update_u32_decimal(h, tag);
+    h = fnv1a_update_ascii(h, b":");
+    h = fnv1a_update_str(h, peer);
+    fmix32(h)
+}
+
+#[inline]
+fn stable_hash_pair(a: &str, b: &str) -> u32 {
+    let mut h = 2166136261u32;
+    h = fnv1a_update_str(h, a);
+    h = fnv1a_update_ascii(h, b":");
+    h = fnv1a_update_str(h, b);
+    fmix32(h)
+}
+
+#[inline]
+fn better_hash_rank(a: (u32, &str), b: (u32, &str)) -> bool {
+    a.0 > b.0 || (a.0 == b.0 && a.1 < b.1)
+}
+
 pub struct CallTopology {
     local_peer: String,
     capabilities: BTreeMap<String, PeerCapability>,
+    sorted_eligible: Vec<String>,
     unhealthy_until: BTreeMap<String, u64>,
     last_heard: BTreeMap<String, u64>,
 }
@@ -136,9 +196,25 @@ impl CallTopology {
         Self {
             local_peer,
             capabilities: BTreeMap::new(),
+            sorted_eligible: Vec::new(),
             unhealthy_until: BTreeMap::new(),
             last_heard: BTreeMap::new(),
         }
+    }
+
+    fn rebuild_sorted_eligible(&mut self) {
+        let mut candidates: Vec<&PeerCapability> = self
+            .capabilities
+            .values()
+            .filter(|cap| cap.direct && !cap.mobile && !cap.background && cap.max_fanout >= 2)
+            .collect();
+        candidates.sort_by(|a, b| {
+            score_capability(b)
+                .cmp(&score_capability(a))
+                .then_with(|| a.peer.cmp(&b.peer))
+        });
+        self.sorted_eligible.clear();
+        self.sorted_eligible.extend(candidates.into_iter().map(|c| c.peer.clone()));
     }
 
     pub fn self_peer(&self) -> &str {
@@ -155,12 +231,14 @@ impl CallTopology {
 
     pub fn update_capability(&mut self, cap: PeerCapability) {
         self.capabilities.insert(cap.peer.clone(), cap);
+        self.rebuild_sorted_eligible();
     }
 
     pub fn remove_peer(&mut self, peer: &str) {
         self.capabilities.remove(peer);
         self.unhealthy_until.remove(peer);
         self.last_heard.remove(peer);
+        self.rebuild_sorted_eligible();
     }
 
     pub fn mark_helper_unhealthy(&mut self, peer: &str, now_ms: u64) {
@@ -199,6 +277,7 @@ impl CallTopology {
         let was_eligible =
             cap.direct && !cap.mobile && !cap.background && cap.max_fanout >= 2 && !was_unhealthy;
         cap.direct = false;
+        self.rebuild_sorted_eligible();
         if was_eligible {
             self.mark_helper_unhealthy(peer, now_ms);
         }
@@ -297,33 +376,30 @@ impl CallTopology {
     }
 
     pub fn eligible_helpers(&self, now_ms: u64) -> Vec<String> {
-        let mut candidates: Vec<&PeerCapability> = self
-            .capabilities
-            .values()
-            .filter(|cap| {
-                if self
-                    .unhealthy_until
-                    .get(&cap.peer)
-                    .is_some_and(|&until| now_ms < until)
-                {
-                    return false;
-                }
-                cap.direct && !cap.mobile && !cap.background && cap.max_fanout >= 2
-            })
-            .collect();
-        candidates.sort_by(|a, b| {
-            score_capability(b)
-                .cmp(&score_capability(a))
-                .then_with(|| a.peer.cmp(&b.peer))
-        });
-        candidates.into_iter().map(|c| c.peer.clone()).collect()
+        if self.unhealthy_until.is_empty() {
+            return self.sorted_eligible.clone();
+        }
+        self.sorted_eligible
+            .iter()
+            .filter(|peer| !self.is_helper_unhealthy(peer, now_ms))
+            .cloned()
+            .collect()
+    }
+
+    fn has_any_eligible_helper(&self, now_ms: u64) -> bool {
+        if self.unhealthy_until.is_empty() {
+            return !self.sorted_eligible.is_empty();
+        }
+        self.sorted_eligible
+            .iter()
+            .any(|peer| !self.is_helper_unhealthy(peer, now_ms))
     }
 
     pub fn mode(&self, now_ms: u64) -> CallTopologyMode {
         if self.capabilities.len() <= MESH_MAX_PEERS {
             return CallTopologyMode::Mesh;
         }
-        if !self.eligible_helpers(now_ms).is_empty() {
+        if self.has_any_eligible_helper(now_ms) {
             CallTopologyMode::Assisted
         } else {
             CallTopologyMode::Mesh
@@ -336,40 +412,48 @@ impl CallTopology {
         sender_tag: u32,
         now_ms: u64,
     ) -> SenderHelperRoute {
-        if self.mode(now_ms) == CallTopologyMode::Mesh {
+        if self.capabilities.len() <= MESH_MAX_PEERS {
             return SenderHelperRoute {
                 mode: CallTopologyMode::Mesh,
                 primary: None,
                 standby: None,
             };
         }
-        let helpers: Vec<String> = self
-            .eligible_helpers(now_ms)
-            .into_iter()
-            .filter(|p| p != sender_peer)
-            .collect();
-        if helpers.is_empty() {
+        let mut best: Option<(u32, &str)> = None;
+        let mut second: Option<(u32, &str)> = None;
+        let mut taken = 0usize;
+        for peer in &self.sorted_eligible {
+            if peer == sender_peer || self.is_helper_unhealthy(peer, now_ms) {
+                continue;
+            }
+            let cand = (stable_hash_tag_peer(sender_tag, peer), peer.as_str());
+            if best.is_none_or(|b| better_hash_rank(cand, b)) {
+                second = best;
+                best = Some(cand);
+            } else if second.is_none_or(|s| better_hash_rank(cand, s)) {
+                second = Some(cand);
+            }
+            taken += 1;
+            if taken >= 4 {
+                break;
+            }
+        }
+        let Some((_, primary)) = best else {
             return SenderHelperRoute {
                 mode: CallTopologyMode::Mesh,
                 primary: None,
                 standby: None,
             };
-        }
-        let mut pool: Vec<String> = helpers.into_iter().take(4).collect();
-        pool.sort_by(|a, b| {
-            let ha = stable_hash(&format!("{sender_tag}:{a}"));
-            let hb = stable_hash(&format!("{sender_tag}:{b}"));
-            hb.cmp(&ha).then_with(|| a.cmp(b))
-        });
+        };
         SenderHelperRoute {
             mode: CallTopologyMode::Assisted,
-            primary: pool.first().cloned(),
-            standby: pool.get(1).cloned(),
+            primary: Some(primary.to_string()),
+            standby: second.map(|(_, p)| p.to_string()),
         }
     }
 
     /// Deterministic helper set a sender uploads to in listener-sharded large rooms.
-    /// Matches `@iris/calls 0.1.4` `senderUploadHelpers` bit-for-bit.
+    /// Matches `@iris/calls` `senderUploadHelpers` bit-for-bit.
     pub fn sender_upload_helpers(
         &self,
         sender_peer: &str,
@@ -377,27 +461,27 @@ impl CallTopology {
         now_ms: u64,
         options: ListenerRouteOptions,
     ) -> Vec<String> {
-        if self.mode(now_ms) == CallTopologyMode::Mesh {
-            return Vec::new();
-        }
-        let helpers: Vec<String> = self
-            .eligible_helpers(now_ms)
-            .into_iter()
-            .filter(|p| p != sender_peer)
-            .collect();
-        if helpers.is_empty() {
+        if self.capabilities.len() <= MESH_MAX_PEERS {
             return Vec::new();
         }
         let target_fanout = options.target_fanout.max(2);
         let max_helpers_per_sender = options.max_helpers_per_sender.max(1);
         let pool_size =
             self.recommended_helper_pool_size(self.capabilities.len(), options.max_pool.max(4));
-        let mut ranked: Vec<String> = helpers.into_iter().take(pool_size).collect();
-        ranked.sort_by(|a, b| {
-            let ha = stable_hash(&format!("{sender_tag}:{a}"));
-            let hb = stable_hash(&format!("{sender_tag}:{b}"));
-            hb.cmp(&ha).then_with(|| a.cmp(b))
-        });
+        let mut ranked: Vec<(u32, &str)> = Vec::with_capacity(pool_size);
+        for peer in &self.sorted_eligible {
+            if peer == sender_peer || self.is_helper_unhealthy(peer, now_ms) {
+                continue;
+            }
+            ranked.push((stable_hash_tag_peer(sender_tag, peer), peer.as_str()));
+            if ranked.len() >= pool_size {
+                break;
+            }
+        }
+        if ranked.is_empty() {
+            return Vec::new();
+        }
+        ranked.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(b.1)));
         let listeners = self.capabilities.len().saturating_sub(1);
         let needed = if listeners <= target_fanout {
             1
@@ -406,12 +490,17 @@ impl CallTopology {
                 .div_ceil(target_fanout)
                 .min(max_helpers_per_sender)
         };
-        ranked.truncate(needed);
         ranked
+            .into_iter()
+            .take(needed)
+            .map(|(_, p)| p.to_string())
+            .collect()
     }
 
     /// Listener-sharded route for a specific `(sender, listener)` pair.
-    /// Matches `@iris/calls 0.1.4` `listenerHelperForSender` bit-for-bit.
+    /// Uses listener-affine helper preference (`stableHash(listener:helper)`) over the sender's
+    /// upload helper set so multiple speakers co-locate onto the same helpers per listener,
+    /// maximizing IC4B bundle consolidation and cutting per-leaf helper links without load skew.
     pub fn listener_helper_for_sender(
         &self,
         sender_peer: &str,
@@ -427,6 +516,15 @@ impl CallTopology {
                 standby: None,
             };
         }
+        if self.unhealthy_until.is_empty() {
+            return self.listener_helper_for_sender_with_eligible(
+                &self.sorted_eligible,
+                sender_peer,
+                sender_tag,
+                listener_peer,
+                options,
+            );
+        }
         let eligible = self.eligible_helpers(now_ms);
         self.listener_helper_for_sender_with_eligible(
             &eligible,
@@ -438,7 +536,7 @@ impl CallTopology {
     }
 
     /// Hot-path variant reusing a precomputed `eligible_helpers(now_ms)` slice
-    /// so O(N) reconciliation does O(1) capability sorting instead of O(N^2 log N).
+    /// with zero intermediate String/Vec allocations for standard pool sizes (<= 16).
     pub fn listener_helper_for_sender_with_eligible(
         &self,
         eligible: &[String],
@@ -458,12 +556,39 @@ impl CallTopology {
         let max_helpers_per_sender = options.max_helpers_per_sender.max(1);
         let pool_size =
             self.recommended_helper_pool_size(self.capabilities.len(), options.max_pool.max(4));
-        let mut ranked: Vec<String> = eligible
-            .iter()
-            .filter(|p| p.as_str() != sender_peer)
-            .take(pool_size)
-            .cloned()
-            .collect();
+
+        // Stack fast-path for standard pool_size <= 16 (avoids Vec heap allocation entirely).
+        let mut stack_buf = [(0u32, ""); 16];
+        let mut heap_buf: Vec<(u32, &str)> = Vec::new();
+        let ranked: &mut [(u32, &str)] = if pool_size <= stack_buf.len() {
+            let mut len = 0usize;
+            for p in eligible {
+                let ps = p.as_str();
+                if ps == sender_peer {
+                    continue;
+                }
+                stack_buf[len] = (stable_hash_tag_peer(sender_tag, ps), ps);
+                len += 1;
+                if len >= pool_size {
+                    break;
+                }
+            }
+            &mut stack_buf[..len]
+        } else {
+            heap_buf.reserve(pool_size);
+            for p in eligible {
+                let ps = p.as_str();
+                if ps == sender_peer {
+                    continue;
+                }
+                heap_buf.push((stable_hash_tag_peer(sender_tag, ps), ps));
+                if heap_buf.len() >= pool_size {
+                    break;
+                }
+            }
+            heap_buf.as_mut_slice()
+        };
+
         if ranked.is_empty() {
             return SenderHelperRoute {
                 mode: CallTopologyMode::Mesh,
@@ -471,14 +596,11 @@ impl CallTopology {
                 standby: None,
             };
         }
-        ranked.sort_by(|a, b| {
-            let ha = stable_hash(&format!("{sender_tag}:{a}"));
-            let hb = stable_hash(&format!("{sender_tag}:{b}"));
-            hb.cmp(&ha).then_with(|| a.cmp(b))
-        });
+        ranked.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(b.1)));
+
         let listeners = self.capabilities.len().saturating_sub(1);
         if listeners <= target_fanout {
-            if ranked.first().is_some_and(|p| p == listener_peer) {
+            if ranked[0].1 == listener_peer {
                 return SenderHelperRoute {
                     mode: CallTopologyMode::Mesh,
                     primary: None,
@@ -486,42 +608,51 @@ impl CallTopology {
                 };
             }
             let standby = match ranked.get(1) {
-                Some(p) if p != listener_peer => Some(p.clone()),
-                _ => ranked.get(2).cloned(),
+                Some(&(_, p)) if p != listener_peer => Some(p.to_string()),
+                _ => ranked.get(2).map(|&(_, p)| p.to_string()),
             };
             return SenderHelperRoute {
                 mode: CallTopologyMode::Assisted,
-                primary: ranked.first().cloned(),
+                primary: Some(ranked[0].1.to_string()),
                 standby,
             };
         }
+
         let needed = listeners
             .div_ceil(target_fanout)
             .min(max_helpers_per_sender);
-        let mut sender_helpers: Vec<String> = ranked.iter().take(needed).cloned().collect();
-        if sender_helpers.iter().any(|p| p == listener_peer) {
+        let sender_helpers = &ranked[..needed.min(ranked.len())];
+        if sender_helpers.iter().any(|&(_, p)| p == listener_peer) {
             return SenderHelperRoute {
                 mode: CallTopologyMode::Mesh,
                 primary: None,
                 standby: None,
             };
         }
-        sender_helpers.sort_by(|a, b| {
-            let ha = stable_hash(&format!("{listener_peer}:{sender_tag}:{a}"));
-            let hb = stable_hash(&format!("{listener_peer}:{sender_tag}:{b}"));
-            hb.cmp(&ha).then_with(|| a.cmp(b))
-        });
-        let primary = sender_helpers.first().cloned();
-        let standby = sender_helpers.get(1).cloned().or_else(|| {
+
+        // Listener-affine single-pass top-2 over sender_helpers (zero allocations, maximizes IC4B bundling).
+        let mut best: Option<(u32, &str)> = None;
+        let mut second: Option<(u32, &str)> = None;
+        for &(_, helper) in sender_helpers {
+            let cand = (stable_hash_pair(listener_peer, helper), helper);
+            if best.is_none_or(|b| better_hash_rank(cand, b)) {
+                second = best;
+                best = Some(cand);
+            } else if second.is_none_or(|s| better_hash_rank(cand, s)) {
+                second = Some(cand);
+            }
+        }
+        let primary = best.map(|(_, p)| p);
+        let standby = second.map(|(_, p)| p).or_else(|| {
             ranked
                 .iter()
-                .find(|h| primary.as_deref() != Some(h.as_str()) && h.as_str() != listener_peer)
-                .cloned()
+                .map(|&(_, h)| h)
+                .find(|&h| primary != Some(h) && h != listener_peer)
         });
         SenderHelperRoute {
             mode: CallTopologyMode::Assisted,
-            primary,
-            standby,
+            primary: primary.map(str::to_string),
+            standby: standby.map(str::to_string),
         }
     }
 }

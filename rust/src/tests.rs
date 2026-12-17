@@ -640,3 +640,89 @@ fn benchmark_rust_sframe_chacha20_poly1305_throughput() {
     #[cfg(not(debug_assertions))]
     assert!(per_roundtrip_us < 100.0);
 }
+
+#[test]
+fn replay_bitmap_handles_out_of_order_boundaries_and_u32_wraparound() {
+    let room_tag = compute_room_tag("replay-bitmap-room");
+    let now = Instant::now();
+    let mk = |seq: u32| {
+        encode_frame(&CallV4Frame {
+            header: CallV4Header {
+                room_tag,
+                sender_tag: 0x1234_5678,
+                track_id: TRACK_AUDIO,
+                flags: FLAG_ENCRYPTED,
+                key_epoch: 1,
+                seq,
+                timestamp_us: 1000,
+            },
+            payload: vec![7u8; 24],
+        })
+        .pop()
+        .unwrap()
+    };
+
+    let mut rx = CallV4Receiver::new_deferred(room_tag);
+    let f300 = rx.receive(&mk(300), now).unwrap();
+    assert!(rx.accept_verified(&f300.header, now));
+    // behind = 255 -> accepted
+    let f45 = rx.receive(&mk(45), now).unwrap();
+    assert!(rx.accept_verified(&f45.header, now));
+    // duplicate 45 -> rejected; behind = 256 -> rejected
+    assert!(rx.receive(&mk(45), now).is_none());
+    assert!(rx.receive(&mk(44), now).is_none());
+
+    // Large jump >= 256 clears old bitmap cleanly
+    let f900 = rx.receive(&mk(900), now).unwrap();
+    assert!(rx.accept_verified(&f900.header, now));
+    assert!(rx.receive(&mk(644), now).is_none());
+    let f645 = rx.receive(&mk(645), now).unwrap();
+    assert!(rx.accept_verified(&f645.header, now));
+
+    // Wraparound across u32::MAX -> 0
+    let mut rx_wrap = CallV4Receiver::new_deferred(room_tag);
+    let f_max = rx_wrap.receive(&mk(u32::MAX - 1), now).unwrap();
+    assert!(rx_wrap.accept_verified(&f_max.header, now));
+    let f_one = rx_wrap.receive(&mk(1), now).unwrap();
+    assert!(rx_wrap.accept_verified(&f_one.header, now));
+    let f_ff = rx_wrap.receive(&mk(u32::MAX), now).unwrap();
+    assert!(rx_wrap.accept_verified(&f_ff.header, now));
+    assert!(rx_wrap.receive(&mk(u32::MAX - 1), now).is_none());
+    assert!(rx_wrap.receive(&mk(u32::MAX), now).is_none());
+}
+
+#[test]
+fn origin_commit_flush_binary_verifies_identically() {
+    let room_tag = compute_room_tag("flush-bin-room");
+    let secret = [0x42u8; 32];
+    let secp = secp256k1::Secp256k1::new();
+    let kp = secp256k1::Keypair::from_seckey_slice(&secp, &secret).unwrap();
+    let (xonly, _) = kp.x_only_public_key();
+    let xbytes = xonly.serialize();
+    let tag = super::wire::sender_tag_from_xonly(&xbytes);
+    let media_key = derive_media_key(&[0x99u8; 32], &room_tag);
+
+    let mut signer = OriginCommitSigner::new(secret, room_tag, tag);
+    let mut verifier = OriginCommitVerifier::new(room_tag);
+    assert!(verifier.register_sender(tag, &xbytes));
+
+    for seq in 1..=8u32 {
+        let hdr = CallV4Header {
+            room_tag,
+            sender_tag: tag,
+            track_id: TRACK_AUDIO,
+            flags: FLAG_ENCRYPTED,
+            key_epoch: 1,
+            seq,
+            timestamp_us: u64::from(seq) * 20_000,
+        };
+        let ct = seal_frame(&media_key, &hdr, &[seq as u8; 40]).unwrap();
+        signer.record(&hdr, &ct);
+        verifier.observe_frame(&hdr, &ct);
+    }
+    let bin = signer.flush_binary().unwrap();
+    assert!(is_origin_commit_packet(&bin));
+    let decoded = decode_origin_commit_binary(&bin, Some(&room_tag)).unwrap();
+    let res = verifier.verify_commit(&decoded);
+    assert!(res.ok && res.verified == 8 && res.forged == 0);
+}

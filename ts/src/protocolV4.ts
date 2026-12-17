@@ -88,11 +88,28 @@ export function computeRoomTag(roomId: string): Uint8Array {
   return sha256(encoder.encode(`iris-call-v4-room:${roomId}`)).subarray(0, 8)
 }
 
+function hexNibble(code: number): number {
+  if (code >= 48 && code <= 57) return code - 48
+  if (code >= 97 && code <= 102) return code - 87
+  if (code >= 65 && code <= 70) return code - 55
+  return -1
+}
+
 export function trySenderTagFromPeer(canonicalPeer: string): number | null {
-  const clean = canonicalPeer.trim()
-  const hex = clean.length === 66 ? clean.slice(2, 10) : clean.length === 64 ? clean.slice(0, 8) : ''
-  if (!/^[0-9a-f]{8}$/i.test(hex)) return null
-  return (parseInt(hex, 16) >>> 0)
+  let start = 0
+  let end = canonicalPeer.length
+  while (start < end && canonicalPeer.charCodeAt(start) <= 32) start++
+  while (end > start && canonicalPeer.charCodeAt(end - 1) <= 32) end--
+  const len = end - start
+  const off = len === 66 ? start + 2 : len === 64 ? start : -1
+  if (off < 0) return null
+  let val = 0
+  for (let i = 0; i < 8; i++) {
+    const n = hexNibble(canonicalPeer.charCodeAt(off + i))
+    if (n < 0) return null
+    val = (val << 4) | n
+  }
+  return val >>> 0
 }
 
 export function senderTagFromPeer(canonicalPeer: string): number {
@@ -312,8 +329,8 @@ interface PartialV4 {
   chunks: Array<Uint8Array | undefined>
 }
 
-function trackKey(senderTag: number, trackId: TrackId): string {
-  return `${senderTag >>> 0}:${trackId}`
+function trackKeyNum(senderTag: number, trackId: TrackId): number {
+  return (senderTag >>> 0) * 8 + trackId
 }
 
 function frameKey(senderTag: number, trackId: TrackId, seq: number): string {
@@ -321,95 +338,196 @@ function frameKey(senderTag: number, trackId: TrackId, seq: number): string {
 }
 
 const REPLAY_WINDOW = 256
+const MAX_COMPLETED = 512
+const EXPIRE_INTERVAL_MS = 50
 
-/** Bounded multi-sender, multi-track fragment reassembler with local NACK tracking and anti-replay. */
+interface ReplayWindowState {
+  highest: number
+  bitmap: Uint32Array // 8 * 32 = 256 bits; bit k = (highest - k) seen
+}
+
+function shiftReplayLeft(bitmap: Uint32Array, shift: number) {
+  if (shift >= REPLAY_WINDOW) {
+    bitmap.fill(0)
+    return
+  }
+  const wordShift = shift >>> 5
+  const bitShift = shift & 31
+  if (bitShift === 0) {
+    for (let i = 7; i >= wordShift; i--) bitmap[i] = bitmap[i - wordShift]
+  } else {
+    const inv = 32 - bitShift
+    for (let i = 7; i >= wordShift; i--) {
+      const src = i - wordShift
+      let v = (bitmap[src] << bitShift) >>> 0
+      if (src > 0) v = (v | (bitmap[src - 1] >>> inv)) >>> 0
+      bitmap[i] = v
+    }
+  }
+  for (let i = 0; i < wordShift; i++) bitmap[i] = 0
+}
+
+/** Bounded multi-sender, multi-track fragment reassembler with local NACK tracking and O(1) 256-bit anti-replay. */
 export class CallV4Receiver {
   private partial = new Map<string, PartialV4>()
-  private completed = new Map<string, number>()
-  private replay = new Map<string, { highest: number; seen: Set<number> }>()
-  private highest = new Map<string, number>()
-  private first = new Map<string, number>()
+  // Zero-string-alloc completed frame tracker: per-track Set<seq> backed by a 512-slot ring buffer.
+  private completedByTrack = new Map<number, Set<number>>()
+  private completedTKey = new Float64Array(MAX_COMPLETED)
+  private completedSeq = new Uint32Array(MAX_COMPLETED)
+  private completedTime = new Float64Array(MAX_COMPLETED)
+  private completedHead = 0
+  private completedCount = 0
+  private replay = new Map<number, ReplayWindowState>()
+  private highest = new Map<number, number>()
+  private first = new Map<number, number>()
   private lastNow = -Infinity
+  private lastExpire = -Infinity
 
   constructor(private readonly roomTag: Uint8Array, private readonly deferReplayCommit = false) {}
 
   highestSeq(senderTag: number, trackId: TrackId): number | undefined {
-    return this.highest.get(trackKey(senderTag, trackId))
+    return this.highest.get(trackKeyNum(senderTag, trackId))
   }
 
   firstSeq(senderTag: number, trackId: TrackId): number | undefined {
-    return this.first.get(trackKey(senderTag, trackId))
+    return this.first.get(trackKeyNum(senderTag, trackId))
   }
 
   resetTrack(senderTag: number, trackId: TrackId) {
-    const tKey = trackKey(senderTag, trackId)
+    const tKey = trackKeyNum(senderTag, trackId)
     this.highest.delete(tKey)
     this.first.delete(tKey)
     this.replay.delete(tKey)
-    const prefix = `${tKey}:`
+    const prefix = `${senderTag >>> 0}:${trackId}:`
     for (const key of this.partial.keys()) if (key.startsWith(prefix)) this.partial.delete(key)
   }
 
   removeSender(senderTag: number) {
-    const prefix = `${senderTag >>> 0}:`
+    const tag = senderTag >>> 0
+    for (const tid of [1, 2, 3, 4] as const) {
+      const tKey = trackKeyNum(tag, tid)
+      this.replay.delete(tKey)
+      this.highest.delete(tKey)
+      this.first.delete(tKey)
+      this.completedByTrack.delete(tKey)
+    }
+    const prefix = `${tag}:`
     for (const key of this.partial.keys()) if (key.startsWith(prefix)) this.partial.delete(key)
-    for (const key of this.completed.keys()) if (key.startsWith(prefix)) this.completed.delete(key)
-    for (const key of this.replay.keys()) if (key.startsWith(prefix)) this.replay.delete(key)
-    for (const key of this.highest.keys()) if (key.startsWith(prefix)) this.highest.delete(key)
-    for (const key of this.first.keys()) if (key.startsWith(prefix)) this.first.delete(key)
   }
 
-  private isReplayed(senderTag: number, trackId: TrackId, seq: number): boolean {
-    const tKey = trackKey(senderTag, trackId)
+  private isReplayed(tKey: number, uSeq: number): boolean {
     const state = this.replay.get(tKey)
     if (!state) return false
-    const uSeq = seq >>> 0
-    if (state.seen.has(uSeq)) return true
     const behind = (state.highest - uSeq) >>> 0
-    // Reject frames older than the sliding replay window behind the highest authenticated seq.
-    return behind > 0 && behind < 0x80000000 && behind >= REPLAY_WINDOW
+    if (behind === 0) return (state.bitmap[0] & 1) !== 0
+    if (behind < 0x80000000) {
+      if (behind >= REPLAY_WINDOW) return true
+      return ((state.bitmap[behind >>> 5] >>> (behind & 31)) & 1) !== 0
+    }
+    return false
+  }
+
+  private hasCompleted(tKey: number, uSeq: number): boolean {
+    const set = this.completedByTrack.get(tKey)
+    return set !== undefined && set.has(uSeq)
+  }
+
+  private popOldestCompleted() {
+    if (this.completedCount === 0) return
+    const idx = this.completedHead
+    const oldTKey = this.completedTKey[idx]
+    const oldSeq = this.completedSeq[idx]
+    this.completedHead = (idx + 1) & (MAX_COMPLETED - 1)
+    this.completedCount--
+    const set = this.completedByTrack.get(oldTKey)
+    if (set) {
+      set.delete(oldSeq)
+      if (set.size === 0) this.completedByTrack.delete(oldTKey)
+    }
   }
 
   /** Commit a frame to the anti-replay window only AFTER AEAD authentication succeeds. */
   acceptVerified(header: Pick<CallV4Header, 'senderTag' | 'trackId' | 'seq'>, now = performance.now()): boolean {
-    if (this.isReplayed(header.senderTag, header.trackId, header.seq)) return false
-    const tKey = trackKey(header.senderTag, header.trackId)
+    const tKey = trackKeyNum(header.senderTag, header.trackId)
     const uSeq = header.seq >>> 0
+    if (this.isReplayed(tKey, uSeq)) return false
     let state = this.replay.get(tKey)
     if (!state) {
-      state = { highest: uSeq, seen: new Set([uSeq]) }
-      this.replay.set(tKey, state)
+      const bitmap = new Uint32Array(8)
+      bitmap[0] = 1
+      this.replay.set(tKey, { highest: uSeq, bitmap })
     } else {
       const ahead = (uSeq - state.highest) >>> 0
       if (ahead > 0 && ahead < 0x80000000) {
+        shiftReplayLeft(state.bitmap, ahead)
         state.highest = uSeq
-        for (const s of state.seen) {
-          const behind = (state.highest - s) >>> 0
-          if (behind >= REPLAY_WINDOW && behind < 0x80000000) state.seen.delete(s)
+        state.bitmap[0] |= 1
+      } else {
+        const behind = (state.highest - uSeq) >>> 0
+        if (behind < REPLAY_WINDOW) {
+          state.bitmap[behind >>> 5] = (state.bitmap[behind >>> 5] | (1 << (behind & 31))) >>> 0
         }
       }
-      state.seen.add(uSeq)
     }
-    this.recordCompleted(frameKey(header.senderTag, header.trackId, uSeq), now)
+    this.recordCompleted(tKey, uSeq, now)
     return true
   }
 
   private expire(now: number) {
     const monotonic = now >= this.lastNow
     if (monotonic) this.lastNow = now
-    for (const [key, frame] of this.partial) {
-      if (now - frame.created > FRAME_TTL_MS) this.partial.delete(key)
-      else if (monotonic) break
+    this.lastExpire = now
+    if (this.partial.size > 0) {
+      for (const [key, frame] of this.partial) {
+        if (now - frame.created > FRAME_TTL_MS) this.partial.delete(key)
+        else if (monotonic) break
+      }
     }
-    for (const [key, received] of this.completed) {
-      if (now - received > 10000) this.completed.delete(key)
-      else if (monotonic) break
+    if (monotonic) {
+      while (this.completedCount > 0 && now - this.completedTime[this.completedHead] > 10000) {
+        this.popOldestCompleted()
+      }
+    } else if (this.completedCount > 0) {
+      // Non-monotonic time jump: compact ring in place keeping unexpired entries.
+      const keep = this.completedCount
+      let writeCount = 0
+      for (let i = 0; i < keep; i++) {
+        const idx = (this.completedHead + i) & (MAX_COMPLETED - 1)
+        const t = this.completedTime[idx]
+        const tk = this.completedTKey[idx]
+        const sq = this.completedSeq[idx]
+        if (now - t > 10000) {
+          const set = this.completedByTrack.get(tk)
+          set?.delete(sq)
+          if (set && set.size === 0) this.completedByTrack.delete(tk)
+        } else {
+          const dst = (this.completedHead + writeCount) & (MAX_COMPLETED - 1)
+          this.completedTKey[dst] = tk
+          this.completedSeq[dst] = sq
+          this.completedTime[dst] = t
+          writeCount++
+        }
+      }
+      this.completedCount = writeCount
     }
   }
 
-  private recordCompleted(key: string, now: number) {
-    this.completed.set(key, now)
-    while (this.completed.size > 512) this.completed.delete(this.completed.keys().next().value!)
+  private recordCompleted(tKey: number, uSeq: number, now: number) {
+    let set = this.completedByTrack.get(tKey)
+    if (set?.has(uSeq)) return
+    if (this.completedCount >= MAX_COMPLETED) {
+      this.popOldestCompleted()
+    }
+    if (!set) {
+      set = new Set<number>()
+      this.completedByTrack.set(tKey, set)
+    }
+    set.add(uSeq)
+    const slot = (this.completedHead + this.completedCount) & (MAX_COMPLETED - 1)
+    this.completedTKey[slot] = tKey
+    this.completedSeq[slot] = uSeq
+    this.completedTime[slot] = now
+    this.completedCount++
   }
 
   missingNacks(now = performance.now()): CallV4Nack[] {
@@ -434,19 +552,21 @@ export class CallV4Receiver {
   }
 
   receive(packet: Uint8Array, now = performance.now()): CallV4Frame | null {
-    this.expire(now)
+    if (now < this.lastExpire || now - this.lastExpire >= EXPIRE_INTERVAL_MS) {
+      this.expire(now)
+    }
     const header = peekCallV4Header(packet)
     if (!header || !roomTagsEqual(header.roomTag, this.roomTag)) return null
 
-    const tKey = trackKey(header.senderTag, header.trackId)
-    if (!this.first.has(tKey)) this.first.set(tKey, header.seq)
+    const tKey = trackKeyNum(header.senderTag, header.trackId)
+    const uSeq = header.seq >>> 0
+    if (!this.first.has(tKey)) this.first.set(tKey, uSeq)
     const prevHigh = this.highest.get(tKey)
-    if (prevHigh === undefined || ((header.seq - prevHigh) >>> 0) < 0x80000000) {
-      this.highest.set(tKey, header.seq)
+    if (prevHigh === undefined || ((uSeq - prevHigh) >>> 0) < 0x80000000) {
+      this.highest.set(tKey, uSeq)
     }
 
-    const fKey = frameKey(header.senderTag, header.trackId, header.seq)
-    if (this.completed.has(fKey) || this.isReplayed(header.senderTag, header.trackId, header.seq)) return null
+    if (this.isReplayed(tKey, uSeq) || this.hasCompleted(tKey, uSeq)) return null
 
     const max = header.trackId === TRACK_AUDIO ? MAX_AUDIO_V4_BYTES : MAX_VIDEO_V4_BYTES
     if (header.fragCount === 1) {
@@ -458,11 +578,13 @@ export class CallV4Receiver {
         trackId: header.trackId,
         flags: header.flags,
         keyEpoch: header.keyEpoch,
-        seq: header.seq,
+        seq: uSeq,
         timestampUs: header.timestampUs,
         payload: packet.slice(HEADER_V4),
       }
     }
+
+    const fKey = frameKey(header.senderTag, header.trackId, uSeq)
 
     let partial = this.partial.get(fKey)
     if (!partial) {

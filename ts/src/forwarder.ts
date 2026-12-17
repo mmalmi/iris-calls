@@ -16,6 +16,10 @@ import {
 const MAX_SUBSCRIPTION_ENTRIES = 64
 const MAX_NACK_PACKETS_PER_SEC = 128
 
+function routeKey(senderTag: number, trackId: TrackId): number {
+  return (senderTag >>> 0) * 8 + trackId
+}
+
 export interface ForwarderSubscriptionEntry {
   senderTag: number
   senderPeer?: string
@@ -103,8 +107,8 @@ export class CallForwarder {
 
   // subscriberPeer -> Map<senderTag, Set<TrackId>>
   private subscriberWants = new Map<string, Map<number, Set<TrackId>>>()
-  // "senderTag:trackId" -> Set<subscriberPeer>
-  private routes = new Map<string, Set<string>>()
+  // numeric routeKey (senderTag * 8 + trackId) -> Set<subscriberPeer>
+  private routes = new Map<number, Set<string>>()
   // senderTag -> sorted TrackId[] currently demanded upstream
   private upstream = new Map<number, TrackId[]>()
 
@@ -112,6 +116,7 @@ export class CallForwarder {
   // key: "senderTag:trackId:seq:fragIndex"
   private cache = new Map<string, CachedDatagram>()
   private cacheBytes = 0
+  private lastCachePrune = -Infinity
 
   // Per-subscriber bounded audio & video queues (audio is always prioritized ahead of video).
   private audioQueues = new Map<string, Uint8Array[]>()
@@ -119,9 +124,10 @@ export class CallForwarder {
   private videoQueues = new Map<string, Uint8Array[]>()
   private videoPumping = new Set<string>()
 
-  // Cross-speaker opaque IC4B audio bundling state per subscriber.
+  // Cross-speaker opaque IC4B audio bundling state per subscriber (reused across ticks).
   private bundleCapable = new Set<string>()
   private audioBundles = new Map<string, { packets: Uint8Array[]; bytes: number }>()
+  private pendingBundleFrames = 0
   private bundleTimer?: ReturnType<typeof setTimeout>
 
   // Active concurrent audio speakers seen on ingress (flood protection).
@@ -137,7 +143,7 @@ export class CallForwarder {
   private overloaded = false
   private overloadedUntil = 0
 
-  private lastKeyframeAt = new Map<string, number>()
+  private lastKeyframeAt = new Map<number, number>()
   private nackWindows = new Map<string, { windowStart: number; count: number }>()
 
   private metrics = {
@@ -180,7 +186,14 @@ export class CallForwarder {
 
   setSubscriberBundleSupport(subscriberPeer: string, supported: boolean) {
     if (supported) this.bundleCapable.add(subscriberPeer)
-    else this.bundleCapable.delete(subscriberPeer)
+    else {
+      this.bundleCapable.delete(subscriberPeer)
+      const pending = this.audioBundles.get(subscriberPeer)
+      if (pending) {
+        this.pendingBundleFrames = Math.max(0, this.pendingBundleFrames - pending.packets.length)
+        this.audioBundles.delete(subscriberPeer)
+      }
+    }
   }
 
   isOverloaded(now = performance.now()): boolean {
@@ -204,7 +217,7 @@ export class CallForwarder {
   }
 
   subscribersFor(senderTag: number, trackId: TrackId): string[] {
-    return [...(this.routes.get(`${senderTag >>> 0}:${trackId}`) ?? [])]
+    return [...(this.routes.get(routeKey(senderTag, trackId)) ?? [])]
   }
 
   setSubscriptions(subscriberPeer: string, entries: readonly ForwarderSubscriptionEntry[]) {
@@ -214,7 +227,7 @@ export class CallForwarder {
       for (const [senderTag, tracks] of previous) {
         affectedSenders.add(senderTag)
         for (const trackId of tracks) {
-          const key = `${senderTag}:${trackId}`
+          const key = routeKey(senderTag, trackId)
           const set = this.routes.get(key)
           set?.delete(subscriberPeer)
           if (set && set.size === 0) this.routes.delete(key)
@@ -242,7 +255,7 @@ export class CallForwarder {
           next.set(tag, set)
         }
         set.add(trackId)
-        const key = `${tag}:${trackId}`
+        const key = routeKey(tag, trackId)
         let peers = this.routes.get(key)
         if (!peers) {
           peers = new Set<string>()
@@ -265,7 +278,11 @@ export class CallForwarder {
     this.videoQueues.delete(subscriberPeer)
     this.videoPumping.delete(subscriberPeer)
     this.bundleCapable.delete(subscriberPeer)
-    this.audioBundles.delete(subscriberPeer)
+    const pending = this.audioBundles.get(subscriberPeer)
+    if (pending) {
+      this.pendingBundleFrames = Math.max(0, this.pendingBundleFrames - pending.packets.length)
+      this.audioBundles.delete(subscriberPeer)
+    }
     this.nackWindows.delete(subscriberPeer)
   }
 
@@ -378,30 +395,48 @@ export class CallForwarder {
       clearTimeout(this.bundleTimer)
       this.bundleTimer = undefined
     }
-    const entries: Array<[string, { packets: Uint8Array[]; bytes: number }]> = targetDst
-      ? (this.audioBundles.has(targetDst) ? [[targetDst, this.audioBundles.get(targetDst)!]] : [])
-      : [...this.audioBundles.entries()]
-    if (!entries.length) return 0
+    if (this.pendingBundleFrames === 0) return 0
 
     let flushedDatagrams = 0
-    const jobs: Promise<void>[] = []
-    for (const [dst, pending] of entries) {
-      this.audioBundles.delete(dst)
-      if (!pending.packets.length || !this.subscriberWants.has(dst)) continue
-      const outDatagrams = pending.packets.length === 1
+    let jobs: Promise<void>[] | undefined
+
+    const flushOne = (dst: string, pending: { packets: Uint8Array[]; bytes: number }) => {
+      const count = pending.packets.length
+      if (count === 0) return
+      this.pendingBundleFrames = Math.max(0, this.pendingBundleFrames - count)
+      if (!this.subscriberWants.has(dst)) {
+        pending.packets.length = 0
+        pending.bytes = 13
+        return
+      }
+      const outDatagrams = count === 1
         ? [pending.packets[0]]
         : encodeCallV4Bundle(this.roomTag, pending.packets, this.maxAudioBundleBytes)
-      if (pending.packets.length >= 2) {
+      pending.packets.length = 0
+      pending.bytes = 13
+      if (count >= 2) {
         this.metrics.audioBundlesSent += outDatagrams.length
-        this.metrics.audioFramesBundled += pending.packets.length
+        this.metrics.audioFramesBundled += count
       }
-      for (const datagram of outDatagrams) {
+      for (let i = 0; i < outDatagrams.length; i++) {
         flushedDatagrams++
-        const job = this.enqueueAudioPacket(dst, datagram, now)
-        if (job) jobs.push(job)
+        const job = this.enqueueAudioPacket(dst, outDatagrams[i], now)
+        if (job) {
+          if (!jobs) jobs = []
+          jobs.push(job)
+        }
       }
     }
-    if (jobs.length) await Promise.allSettled(jobs)
+
+    if (targetDst) {
+      const pending = this.audioBundles.get(targetDst)
+      if (pending) flushOne(targetDst, pending)
+    } else {
+      for (const [dst, pending] of this.audioBundles) {
+        if (pending.packets.length > 0) flushOne(dst, pending)
+      }
+    }
+    if (jobs) await Promise.allSettled(jobs)
     return flushedDatagrams
   }
 
@@ -409,7 +444,7 @@ export class CallForwarder {
     for (const senderTag of senders) {
       const tracks: TrackId[] = []
       for (const trackId of [1, 2, 3, 4] as const) {
-        const subs = this.routes.get(`${senderTag}:${trackId}`)
+        const subs = this.routes.get(routeKey(senderTag, trackId))
         if (subs && subs.size > 0) tracks.push(trackId)
       }
       const prev = this.upstream.get(senderTag) ?? []
@@ -422,6 +457,7 @@ export class CallForwarder {
   }
 
   private pruneCache(now: number) {
+    this.lastCachePrune = now
     for (const [key, item] of this.cache) {
       if (now - item.createdAt > this.cacheTtlMs) {
         this.cache.delete(key)
@@ -439,17 +475,23 @@ export class CallForwarder {
   }
 
   private rememberPacket(senderTag: number, trackId: TrackId, seq: number, fragIndex: number, payload: Uint8Array, now: number) {
-    this.pruneCache(now)
     const key = `${senderTag >>> 0}:${trackId}:${seq >>> 0}:${fragIndex}`
     if (this.cache.has(key)) return
     this.cache.set(key, { createdAt: now, payload })
     this.cacheBytes += payload.byteLength
-    this.pruneCache(now)
+    if (
+      this.cache.size > this.maxCachePackets
+      || this.cacheBytes > this.maxCacheBytes
+      || now - this.lastCachePrune >= 25
+      || now < this.lastCachePrune
+    ) {
+      this.pruneCache(now)
+    }
   }
 
   /** Coalesces bursts of downstream keyframe requests into bounded upstream PLIs. */
   handleKeyframeRequest(senderTag: number, trackId: TrackId, now = performance.now()): boolean {
-    const key = `${senderTag >>> 0}:${trackId}`
+    const key = routeKey(senderTag, trackId)
     const last = this.lastKeyframeAt.get(key)
     if (last !== undefined && now - last < this.keyframeCooldownMs) {
       this.metrics.keyframesCoalesced++
@@ -463,7 +505,7 @@ export class CallForwarder {
   /** Answers rate-limited downstream fragment NACKs directly from local cache without hitting the publisher. */
   async handleNack(subscriberPeer: string, nack: CallV4Nack, now = performance.now()): Promise<number> {
     this.pruneCache(now)
-    const route = this.routes.get(`${nack.senderTag >>> 0}:${nack.trackId}`)
+    const route = this.routes.get(routeKey(nack.senderTag, nack.trackId))
     if (!route || !route.has(subscriberPeer)) return 0
     let window = this.nackWindows.get(subscriberPeer)
     if (!window || now - window.windowStart >= 1000) {
@@ -505,7 +547,7 @@ export class CallForwarder {
       this.rememberPacket(header.senderTag, header.trackId, header.seq, header.fragIndex, packet, now)
     }
 
-    const route = this.routes.get(`${header.senderTag >>> 0}:${header.trackId}`)
+    const route = this.routes.get(routeKey(header.senderTag, header.trackId))
     if (!route || route.size === 0) return 0
 
     if (isAudio && !this.allowAudioSpeaker(header.senderTag, now)) {
@@ -514,9 +556,10 @@ export class CallForwarder {
 
     const isKeyframe = (header.flags & FLAG_KEYFRAME) !== 0
     const isDiscardable = (header.flags & FLAG_DISCARDABLE) !== 0
+    const aqmThreshold = Math.max(0, Math.floor(this.maxSubscriberQueuePackets * 0.6))
 
     let forwarded = 0
-    const jobs: Promise<void>[] = []
+    let jobs: Promise<void>[] | undefined
     for (const dst of route) {
       // Loop prevention: never echo back to ingress peer.
       if (dst === fromPeer) continue
@@ -528,10 +571,11 @@ export class CallForwarder {
           const addedBytes = 2 + packet.byteLength
           if (
             pending
+            && pending.packets.length > 0
             && (pending.packets.length >= MAX_BUNDLE_V4_ITEMS || pending.bytes + addedBytes > this.maxAudioBundleBytes)
           ) {
+            if (!jobs) jobs = []
             jobs.push(this.flushAudioBundles(dst, now).then(() => {}))
-            pending = undefined
           }
           if (!pending) {
             pending = { packets: [], bytes: 13 }
@@ -539,19 +583,25 @@ export class CallForwarder {
           }
           pending.packets.push(packet)
           pending.bytes += addedBytes
+          this.pendingBundleFrames++
           this.scheduleBundleFlush()
           continue
         }
         // Bounded per-subscriber audio pump (always ahead of video, never unbounded).
         const job = this.enqueueAudioPacket(dst, packet, now)
-        if (job) jobs.push(job)
+        if (job) {
+          if (!jobs) jobs = []
+          jobs.push(job)
+        }
         continue
       }
 
-      const queue = this.videoQueues.get(dst) ?? []
-      if (!this.videoQueues.has(dst)) this.videoQueues.set(dst, queue)
+      let queue = this.videoQueues.get(dst)
+      if (!queue) {
+        queue = []
+        this.videoQueues.set(dst, queue)
+      }
       const busy = this.videoPumping.has(dst)
-      const aqmThreshold = Math.max(0, Math.floor(this.maxSubscriberQueuePackets * 0.6))
 
       // Active queue management under real subscriber congestion:
       // 1) Shed discardable temporal frames first; 2) shed deltas when full; 3) always preserve keyframes.
@@ -569,12 +619,14 @@ export class CallForwarder {
 
       forwarded++
       queue.push(packet)
-      if (!this.videoPumping.has(dst)) {
+      if (!busy) {
         this.videoPumping.add(dst)
+        const q = queue
+        if (!jobs) jobs = []
         jobs.push((async () => {
           try {
-            while (queue.length > 0 && this.subscriberWants.has(dst)) {
-              const next = queue.shift()!
+            while (q.length > 0 && this.subscriberWants.has(dst)) {
+              const next = q.shift()!
               this.recordOut(next.byteLength, now)
               await this.sendDatagram(dst, next)
             }
@@ -587,7 +639,7 @@ export class CallForwarder {
       }
     }
 
-    if (jobs.length) await Promise.allSettled(jobs)
+    if (jobs) await Promise.allSettled(jobs)
     return forwarded
   }
 
@@ -601,12 +653,14 @@ export class CallForwarder {
     this.upstream.clear()
     this.cache.clear()
     this.cacheBytes = 0
+    this.lastCachePrune = -Infinity
     this.audioQueues.clear()
     this.audioPumping.clear()
     this.videoQueues.clear()
     this.videoPumping.clear()
     this.bundleCapable.clear()
     this.audioBundles.clear()
+    this.pendingBundleFrames = 0
     this.activeAudioSpeakers.clear()
     this.lastKeyframeAt.clear()
     this.nackWindows.clear()

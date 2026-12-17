@@ -13,13 +13,16 @@ import {
   CallOpus,
   CallTopology,
   CallV4Receiver,
+  FLAG_DISCARDABLE,
   FLAG_ENCRYPTED,
   FLAG_KEYFRAME,
   LAYER_PROFILES,
   OriginCommitSigner,
   OriginCommitVerifier,
+  ReceiverLayerGuard,
   SenderKeyRing,
   TRACK_AUDIO,
+  TRACK_SCREEN,
   TRACK_VIDEO_HIGH,
   TRACK_VIDEO_LOW,
   aggregatePublisherDemand,
@@ -660,4 +663,162 @@ test('ActiveAudioSelector enforces receiver-driven top-4 with sticky hysteresis 
   assert.equal(AUDIO_PROFILES.largeRoom.frameMs, 40)
   assert.equal(AUDIO_PROFILES.largeRoom.samplesPerFrame, 1920)
   assert.equal(AUDIO_PROFILES.largeRoom.bitrate, 16_000)
+})
+
+test('CallV4Receiver 256-bit replay bitmap handles out-of-order, boundary 255/256, large jumps, and u32 wraparound', () => {
+  const roomTag = computeRoomTag('replay-bitmap-room')
+  const rx = new CallV4Receiver(roomTag, true)
+  const senderTag = 0x12345678
+  const mk = seq => encodeCallV4({
+    roomTag,
+    senderTag,
+    trackId: TRACK_AUDIO,
+    flags: FLAG_ENCRYPTED,
+    keyEpoch: 1,
+    seq: seq >>> 0,
+    timestampUs: 1000,
+    payload: new Uint8Array(24).fill(7),
+  })[0]
+
+  // Accept seq=300, then out-of-order seq=45 (behind=255 -> accepted), seq=44 (behind=256 -> rejected), duplicate 45 -> rejected.
+  const f300 = rx.receive(mk(300), 1000)
+  assert.ok(f300 && rx.acceptVerified(f300, 1000))
+  const f45 = rx.receive(mk(45), 1001)
+  assert.ok(f45 && rx.acceptVerified(f45, 1001))
+  assert.equal(rx.receive(mk(45), 1002), null)
+  assert.equal(rx.receive(mk(44), 1003), null)
+
+  // Large jump >= 256 clears old bitmap cleanly.
+  const f900 = rx.receive(mk(900), 1010)
+  assert.ok(f900 && rx.acceptVerified(f900, 1010))
+  assert.equal(rx.receive(mk(644), 1011), null) // behind = 256
+  const f645 = rx.receive(mk(645), 1012) // behind = 255
+  assert.ok(f645 && rx.acceptVerified(f645, 1012))
+
+  // Wraparound across u32::MAX -> 0
+  const rxWrap = new CallV4Receiver(roomTag, true)
+  const fMax = rxWrap.receive(mk(0xfffffffe), 1000)
+  assert.ok(fMax && rxWrap.acceptVerified(fMax, 1000))
+  const fZero = rxWrap.receive(mk(1), 1001)
+  assert.ok(fZero && rxWrap.acceptVerified(fZero, 1001))
+  const fFf = rxWrap.receive(mk(0xffffffff), 1002)
+  assert.ok(fFf && rxWrap.acceptVerified(fFf, 1002))
+  assert.equal(rxWrap.receive(mk(0xfffffffe), 1003), null)
+  assert.equal(rxWrap.receive(mk(0xffffffff), 1004), null)
+})
+
+test('CallOpus PLC concealment & DTX suppression, CallAdaptation backoff/recovery, ReceiverLayerGuard, forwarder NACK/AQM, and epoch lockout', async () => {
+  // 1. Opus PLC + DTX suppression + speech resumption
+  const opus = await CallOpus.open()
+  try {
+    const tone = new Float32Array(960)
+    for (let i = 0; i < 960; i++) tone[i] = Math.sin((i * 2 * Math.PI * 440) / 48000) * 0.3
+    const speechPkt = opus.encode(tone)
+    assert.equal(isDtxPacket(speechPkt), false)
+    assert.equal(opus.decode(speechPkt)?.length, 960)
+    // PLC concealment for lost frame
+    const concealed = opus.decode(null)
+    assert.ok(concealed && concealed.length === 960)
+    // Sustained silence triggers Opus DTX
+    const silence = new Float32Array(960)
+    let sawDtx = false
+    for (let i = 0; i < 40; i++) {
+      if (isDtxPacket(opus.encode(silence))) { sawDtx = true; break }
+    }
+    assert.equal(sawDtx, true)
+    assert.equal(isDtxPacket(opus.encode(tone)), false)
+  } finally {
+    opus.close()
+  }
+
+  // 2. CallAdaptation step-down under packet loss + recovery + wraparound
+  const adapt = new CallAdaptation(2_000_000, 0, 150_000)
+  for (let seq = 1; seq <= 30; seq++) adapt.sentFrame(seq)
+  adapt.feedback({ feedback_seq: 1, video_seq: 30, received_frames: 15, received_bytes: 50_000, interval_ms: 1000 }, 1000)
+  assert.ok(adapt.target < 1_000_000)
+  const lowered = adapt.target
+  for (let round = 2; round <= 6; round++) {
+    const endSeq = 30 + (round - 1) * 30
+    for (let s = endSeq - 29; s <= endSeq; s++) adapt.sentFrame(s)
+    adapt.feedback({ feedback_seq: round, video_seq: endSeq, received_frames: 30, received_bytes: 250_000, interval_ms: 1000 }, round * 1000)
+  }
+  assert.ok(adapt.target > lowered)
+
+  // 3. ReceiverLayerGuard isolates a single congested viewer without degrading others
+  const guard = new ReceiverLayerGuard({ downgradeLossRatio: 0.12, recoverHealthyMs: 3000 })
+  assert.equal(guard.report('peer-a', 'high', { expected: 30, received: 20, intervalMs: 1000 }), 'low')
+  assert.equal(guard.isDegraded('peer-a'), true)
+  assert.equal(guard.report('peer-a', 'low', { expected: 15, received: 15, intervalMs: 2000 }), 'low')
+  assert.equal(guard.report('peer-a', 'low', { expected: 15, received: 15, intervalMs: 1000 }), 'high')
+  assert.equal(guard.isDegraded('peer-a'), false)
+
+  // 4. CallV4Receiver NACK tracking & partial expiry + CallForwarder NACK cache, keyframe coalescing, and discardable AQM
+  const roomTag = computeRoomTag('nack-aqm-rekey-room')
+  const senderPeer = '02' + '11'.repeat(32)
+  const subPeer = '02' + '22'.repeat(32)
+  const senderTag = senderTagFromPeer(senderPeer)
+  const bigFrame = encodeCallV4({
+    roomTag,
+    senderTag,
+    trackId: TRACK_VIDEO_HIGH,
+    flags: FLAG_ENCRYPTED | FLAG_KEYFRAME,
+    keyEpoch: 1,
+    seq: 7,
+    timestampUs: 33333,
+    payload: new Uint8Array(2500).fill(0x42),
+  })
+  assert.equal(bigFrame.length, 3)
+
+  const rx = new CallV4Receiver(roomTag)
+  assert.equal(rx.receive(bigFrame[0], 1000), null)
+  assert.equal(rx.receive(bigFrame[2], 1005), null)
+  const nacks = rx.missingNacks(1060)
+  assert.equal(nacks.length, 1)
+  assert.deepEqual(nacks[0].missing, [1])
+  const completed = rx.receive(bigFrame[1], 1070)
+  assert.ok(completed && completed.payload.length === 2500)
+  // Stale partial expires after 250ms
+  const staleFrame = encodeCallV4({
+    roomTag,
+    senderTag,
+    trackId: TRACK_VIDEO_HIGH,
+    flags: FLAG_ENCRYPTED,
+    keyEpoch: 1,
+    seq: 8,
+    timestampUs: 66666,
+    payload: new Uint8Array(2500).fill(0x43),
+  })
+  assert.equal(rx.receive(staleFrame[0], 2000), null)
+  assert.equal(rx.receive(staleFrame[1], 2400), null)
+  assert.equal(rx.receive(staleFrame[2], 2405), null)
+
+  let nackDelivered = 0
+  let keyframeRequests = 0
+  const fwd = new CallForwarder({
+    roomTag,
+    sendDatagram: async () => { nackDelivered++ },
+    onKeyframeNeeded: () => { keyframeRequests++ },
+  })
+  fwd.setSubscriptions(subPeer, [{ senderTag, tracks: [TRACK_VIDEO_HIGH, TRACK_SCREEN] }])
+  for (const pkt of bigFrame) await fwd.ingestDatagram(senderPeer, pkt, 1000)
+  const repaired = await fwd.handleNack(subPeer, { senderTag, trackId: TRACK_VIDEO_HIGH, seq: 7, missing: [1] }, 1050)
+  assert.equal(repaired, 1)
+  assert.equal(fwd.stats().nacksServedLocally, 1)
+  assert.equal(fwd.handleKeyframeRequest(senderTag, TRACK_VIDEO_HIGH, 1000), true)
+  assert.equal(fwd.handleKeyframeRequest(senderTag, TRACK_VIDEO_HIGH, 1100), false)
+  assert.equal(fwd.stats().keyframesCoalesced, 1)
+  assert.equal(keyframeRequests, 1)
+  assert.ok(nackDelivered >= 4)
+  fwd.clear()
+
+  // 5. SenderKeyRing epoch rotation locks out removed peer
+  const ringA = new SenderKeyRing(roomTag)
+  const ringRemoved = new SenderKeyRing(roomTag)
+  const ep1 = ringA.rotateLocalEpoch()
+  ringRemoved.installRemoteKey(senderTag, ep1.epoch, ep1.secret, 1000)
+  const ep2 = ringA.rotateLocalEpoch()
+  const hdr2 = { roomTag, senderTag, trackId: TRACK_VIDEO_HIGH, flags: FLAG_ENCRYPTED | FLAG_DISCARDABLE, keyEpoch: ep2.epoch, seq: 9, timestampUs: 99999 }
+  const ct2 = sealCallV4Frame(ringA.localMediaKey(), hdr2, new Uint8Array([1, 2, 3, 4]))
+  assert.equal(ringRemoved.remoteMediaKey(senderTag, ep2.epoch, 1000), undefined)
+  assert.equal(openCallV4Frame(ringRemoved.remoteMediaKey(senderTag, ep1.epoch, 1000), hdr2, ct2), null)
 })

@@ -89,11 +89,11 @@ pub fn is_v4_bundle(packet: &[u8]) -> bool {
     packet.len() > BUNDLE_V4_HEADER + 2 && packet.starts_with(b"IC4B")
 }
 
-/// Packs opaque encrypted IC04 packets into bounded IC4B bundle datagrams
-/// bit-for-bit interoperable with `@iris/calls 0.1.4` `encodeCallV4Bundle`.
-pub fn encode_v4_bundle(
+/// Generic slice-backed IC4B packer used internally by `CallForwarder` (e.g. `&[Arc<[u8]>]`)
+/// as well as the public `encode_v4_bundle(&[Vec<u8>])`.
+pub(crate) fn encode_v4_bundle_refs<T: AsRef<[u8]>>(
     room_tag: &[u8; 8],
-    packets: &[Vec<u8>],
+    packets: &[T],
     max_bytes: usize,
 ) -> Vec<Vec<u8>> {
     if packets.is_empty() {
@@ -102,7 +102,7 @@ pub fn encode_v4_bundle(
     let min_cap = BUNDLE_V4_HEADER + 2 + HEADER_V4 + 1;
     let cap = max_bytes.clamp(min_cap, MAX_BUNDLE_V4_BYTES);
     let mut out = Vec::new();
-    let mut batch: Vec<&[u8]> = Vec::new();
+    let mut batch: Vec<&[u8]> = Vec::with_capacity(packets.len().min(MAX_BUNDLE_V4_ITEMS));
     let mut batch_bytes = BUNDLE_V4_HEADER;
 
     let flush = |batch: &mut Vec<&[u8]>, batch_bytes: &mut usize, out: &mut Vec<Vec<u8>>| {
@@ -122,7 +122,8 @@ pub fn encode_v4_bundle(
         *batch_bytes = BUNDLE_V4_HEADER;
     };
 
-    for pkt in packets {
+    for pkt_ref in packets {
+        let pkt = pkt_ref.as_ref();
         if !is_v4_packet(pkt) || pkt.len() > HEADER_V4 + CHUNK_V4 {
             continue;
         }
@@ -134,11 +135,21 @@ pub fn encode_v4_bundle(
         if batch.len() >= MAX_BUNDLE_V4_ITEMS || batch_bytes + needed > cap {
             flush(&mut batch, &mut batch_bytes, &mut out);
         }
-        batch.push(pkt.as_slice());
+        batch.push(pkt);
         batch_bytes += needed;
     }
     flush(&mut batch, &mut batch_bytes, &mut out);
     out
+}
+
+/// Packs opaque encrypted IC04 packets into bounded IC4B bundle datagrams
+/// bit-for-bit interoperable with `@iris/calls` `encodeCallV4Bundle`.
+pub fn encode_v4_bundle(
+    room_tag: &[u8; 8],
+    packets: &[Vec<u8>],
+    max_bytes: usize,
+) -> Vec<Vec<u8>> {
+    encode_v4_bundle_refs(room_tag, packets, max_bytes)
 }
 
 /// Zero-copy unpacker returning slices of each inner IC04 packet.
@@ -197,19 +208,28 @@ pub fn compute_room_tag(room_id: &str) -> [u8; 8] {
     tag
 }
 
-pub fn sender_tag_from_peer(canonical_peer: &str) -> Option<u32> {
-    let clean = canonical_peer.trim();
-    if !clean.is_ascii() {
-        return None;
+#[inline]
+fn hex_nibble(b: u8) -> Option<u32> {
+    match b {
+        b'0'..=b'9' => Some(u32::from(b - b'0')),
+        b'a'..=b'f' => Some(u32::from(b - b'a' + 10)),
+        b'A'..=b'F' => Some(u32::from(b - b'A' + 10)),
+        _ => None,
     }
-    let slice = if clean.len() == 66 {
-        clean.get(2..10)?
-    } else if clean.len() == 64 {
-        clean.get(..8)?
-    } else {
-        return None;
+}
+
+pub fn sender_tag_from_peer(canonical_peer: &str) -> Option<u32> {
+    let bytes = canonical_peer.trim().as_bytes();
+    let slice = match bytes.len() {
+        66 => &bytes[2..10],
+        64 => &bytes[..8],
+        _ => return None,
     };
-    u32::from_str_radix(slice, 16).ok()
+    let mut val = 0u32;
+    for &b in slice {
+        val = (val << 4) | hex_nibble(b)?;
+    }
+    Some(val)
 }
 
 #[inline]
@@ -334,10 +354,86 @@ struct PartialFrame {
 type FrameKey = (u32, u8, u32);
 type TrackKey = (u32, u8);
 
+/// O(1), zero-allocation 256-bit sliding anti-replay window.
+/// Bit `k` (0..256) is 1 iff `highest.wrapping_sub(k)` was accepted.
+#[derive(Clone, Copy)]
 struct ReplayWindow {
     highest: u32,
-    seen: std::collections::BTreeSet<u32>,
+    bitmap: [u64; 4],
 }
+
+impl ReplayWindow {
+    #[inline]
+    fn new(seq: u32) -> Self {
+        Self {
+            highest: seq,
+            bitmap: [1, 0, 0, 0],
+        }
+    }
+
+    #[inline]
+    fn is_replayed(&self, seq: u32) -> bool {
+        let behind = self.highest.wrapping_sub(seq);
+        if behind == 0 {
+            return (self.bitmap[0] & 1) != 0;
+        }
+        if behind < 0x8000_0000 {
+            if behind >= REPLAY_WINDOW {
+                return true;
+            }
+            let word = (behind >> 6) as usize;
+            let bit = behind & 63;
+            return ((self.bitmap[word] >> bit) & 1) != 0;
+        }
+        false
+    }
+
+    #[inline]
+    fn shift_left(&mut self, shift: u32) {
+        if shift >= 256 {
+            self.bitmap = [0; 4];
+            return;
+        }
+        let word_shift = (shift >> 6) as usize;
+        let bit_shift = shift & 63;
+        let mut next = [0u64; 4];
+        if bit_shift == 0 {
+            for i in word_shift..4 {
+                next[i] = self.bitmap[i - word_shift];
+            }
+        } else {
+            let inv = 64 - bit_shift;
+            for i in word_shift..4 {
+                let src = i - word_shift;
+                let mut v = self.bitmap[src] << bit_shift;
+                if src > 0 {
+                    v |= self.bitmap[src - 1] >> inv;
+                }
+                next[i] = v;
+            }
+        }
+        self.bitmap = next;
+    }
+
+    #[inline]
+    fn mark(&mut self, seq: u32) {
+        let ahead = seq.wrapping_sub(self.highest);
+        if ahead > 0 && ahead < 0x8000_0000 {
+            self.shift_left(ahead);
+            self.highest = seq;
+            self.bitmap[0] |= 1;
+        } else {
+            let behind = self.highest.wrapping_sub(seq);
+            if behind < REPLAY_WINDOW {
+                let word = (behind >> 6) as usize;
+                let bit = behind & 63;
+                self.bitmap[word] |= 1u64 << bit;
+            }
+        }
+    }
+}
+
+const EXPIRE_INTERVAL: Duration = Duration::from_millis(50);
 
 pub struct CallV4Receiver {
     room_tag: [u8; 8],
@@ -349,6 +445,8 @@ pub struct CallV4Receiver {
     replay: BTreeMap<TrackKey, ReplayWindow>,
     highest: BTreeMap<TrackKey, u32>,
     first: BTreeMap<TrackKey, u32>,
+    last_expire: Option<Instant>,
+    last_now: Option<Instant>,
 }
 
 impl CallV4Receiver {
@@ -373,6 +471,8 @@ impl CallV4Receiver {
             replay: BTreeMap::new(),
             highest: BTreeMap::new(),
             first: BTreeMap::new(),
+            last_expire: None,
+            last_now: None,
         }
     }
 
@@ -404,15 +504,11 @@ impl CallV4Receiver {
         self.completed_order.retain(|&(s, _, _)| s != sender_tag);
     }
 
+    #[inline]
     fn is_replayed(&self, sender_tag: u32, track_id: u8, seq: u32) -> bool {
-        let Some(state) = self.replay.get(&(sender_tag, track_id)) else {
-            return false;
-        };
-        if state.seen.contains(&seq) {
-            return true;
-        }
-        let behind = state.highest.wrapping_sub(seq);
-        behind > 0 && behind < 0x8000_0000 && behind >= REPLAY_WINDOW
+        self.replay
+            .get(&(sender_tag, track_id))
+            .is_some_and(|state| state.is_replayed(seq))
     }
 
     /// Commits a frame to the sliding anti-replay window after AEAD verification succeeds.
@@ -421,45 +517,62 @@ impl CallV4Receiver {
             return false;
         }
         let t_key = (header.sender_tag, header.track_id);
-        if self.replay.contains_key(&t_key) || self.replay.len() < MAX_TRACKED_TRACKS {
-            match self.replay.get_mut(&t_key) {
-                None => {
-                    let mut seen = std::collections::BTreeSet::new();
-                    seen.insert(header.seq);
-                    self.replay.insert(
-                        t_key,
-                        ReplayWindow {
-                            highest: header.seq,
-                            seen,
-                        },
-                    );
-                }
-                Some(state) => {
-                    let ahead = header.seq.wrapping_sub(state.highest);
-                    if ahead > 0 && ahead < 0x8000_0000 {
-                        state.highest = header.seq;
-                        let highest = state.highest;
-                        state.seen.retain(|&s| {
-                            let behind = highest.wrapping_sub(s);
-                            !(behind >= REPLAY_WINDOW && behind < 0x8000_0000)
-                        });
-                    }
-                    state.seen.insert(header.seq);
-                }
-            }
+        if let Some(state) = self.replay.get_mut(&t_key) {
+            state.mark(header.seq);
+        } else if self.replay.len() < MAX_TRACKED_TRACKS {
+            self.replay.insert(t_key, ReplayWindow::new(header.seq));
         }
         self.record_completed((header.sender_tag, header.track_id, header.seq), now);
         true
     }
 
     fn expire(&mut self, now: Instant) {
-        self.partial
-            .retain(|_, f| now.saturating_duration_since(f.created) <= FRAME_TTL);
-        self.partial_order.retain(|k| self.partial.contains_key(k));
-        self.completed
-            .retain(|_, &mut at| now.saturating_duration_since(at) <= COMPLETED_TTL);
-        self.completed_order
-            .retain(|k| self.completed.contains_key(k));
+        let monotonic = self.last_now.is_none_or(|prev| now >= prev);
+        if monotonic {
+            self.last_now = Some(now);
+            while let Some(&front) = self.partial_order.front() {
+                match self.partial.get(&front) {
+                    None => {
+                        self.partial_order.pop_front();
+                    }
+                    Some(f) if now.saturating_duration_since(f.created) > FRAME_TTL => {
+                        self.partial_order.pop_front();
+                        self.partial.remove(&front);
+                    }
+                    Some(_) => break,
+                }
+            }
+            while let Some(&front) = self.completed_order.front() {
+                match self.completed.get(&front) {
+                    None => {
+                        self.completed_order.pop_front();
+                    }
+                    Some(&at) if now.saturating_duration_since(at) > COMPLETED_TTL => {
+                        self.completed_order.pop_front();
+                        self.completed.remove(&front);
+                    }
+                    Some(_) => break,
+                }
+            }
+        } else {
+            self.partial
+                .retain(|_, f| now.saturating_duration_since(f.created) <= FRAME_TTL);
+            self.partial_order.retain(|k| self.partial.contains_key(k));
+            self.completed
+                .retain(|_, &mut at| now.saturating_duration_since(at) <= COMPLETED_TTL);
+            self.completed_order
+                .retain(|k| self.completed.contains_key(k));
+        }
+        self.last_expire = Some(now);
+    }
+
+    #[inline]
+    fn maybe_expire(&mut self, now: Instant) {
+        if self.last_expire.is_none_or(|t| {
+            now < t || now.saturating_duration_since(t) >= EXPIRE_INTERVAL
+        }) {
+            self.expire(now);
+        }
     }
 
     fn record_completed(&mut self, key: FrameKey, now: Instant) {
@@ -514,7 +627,7 @@ impl CallV4Receiver {
     }
 
     pub fn receive(&mut self, packet: &[u8], now: Instant) -> Option<CallV4Frame> {
-        self.expire(now);
+        self.maybe_expire(now);
         let parsed = peek_header(packet)?;
         let h = parsed.header;
         if h.room_tag != self.room_tag {
@@ -522,19 +635,17 @@ impl CallV4Receiver {
         }
 
         let t_key = (h.sender_tag, h.track_id);
-        if self.highest.contains_key(&t_key) || self.highest.len() < MAX_TRACKED_TRACKS {
-            self.first.entry(t_key).or_insert(h.seq);
-            let update_high = self
-                .highest
-                .get(&t_key)
-                .is_none_or(|&prev| h.seq.wrapping_sub(prev) < 0x8000_0000);
-            if update_high {
-                self.highest.insert(t_key, h.seq);
+        if let Some(prev) = self.highest.get_mut(&t_key) {
+            if h.seq.wrapping_sub(*prev) < 0x8000_0000 {
+                *prev = h.seq;
             }
+        } else if self.highest.len() < MAX_TRACKED_TRACKS {
+            self.first.entry(t_key).or_insert(h.seq);
+            self.highest.insert(t_key, h.seq);
         }
 
         let f_key = (h.sender_tag, h.track_id, h.seq);
-        if self.completed.contains_key(&f_key) || self.is_replayed(h.sender_tag, h.track_id, h.seq)
+        if self.is_replayed(h.sender_tag, h.track_id, h.seq) || self.completed.contains_key(&f_key)
         {
             return None;
         }

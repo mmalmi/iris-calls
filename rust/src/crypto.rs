@@ -174,13 +174,31 @@ pub fn open_frame(
     )
 }
 
-pub fn hex_encode(bytes: &[u8]) -> String {
-    use std::fmt::Write as _;
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for &b in bytes {
-        let _ = write!(out, "{b:02x}");
+const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
+
+#[inline]
+fn hex_nibble_u8(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
     }
-    out
+}
+
+#[inline]
+fn write_hex_bytes(dst: &mut [u8], src: &[u8]) {
+    for (i, &b) in src.iter().enumerate() {
+        dst[i * 2] = HEX_LOWER[(b >> 4) as usize];
+        dst[i * 2 + 1] = HEX_LOWER[(b & 0x0f) as usize];
+    }
+}
+
+pub fn hex_encode(bytes: &[u8]) -> String {
+    let mut out = vec![0u8; bytes.len() * 2];
+    write_hex_bytes(&mut out, bytes);
+    // SAFETY: `HEX_LOWER` contains strictly ASCII bytes.
+    unsafe { String::from_utf8_unchecked(out) }
 }
 
 pub fn hex_decode(hex: &str) -> Option<Vec<u8>> {
@@ -190,8 +208,32 @@ pub fn hex_decode(hex: &str) -> Option<Vec<u8>> {
     }
     let mut out = Vec::with_capacity(bytes.len() / 2);
     for pair in bytes.chunks_exact(2) {
-        let s = std::str::from_utf8(pair).ok()?;
-        out.push(u8::from_str_radix(s, 16).ok()?);
+        let hi = hex_nibble_u8(pair[0])?;
+        let lo = hex_nibble_u8(pair[1])?;
+        out.push((hi << 4) | lo);
+    }
+    Some(out)
+}
+
+#[inline]
+fn hex_decode_16_lower(hex: &str) -> Option<[u8; 16]> {
+    let bytes = hex.as_bytes();
+    if bytes.len() != 32 {
+        return None;
+    }
+    let mut out = [0u8; 16];
+    for i in 0..16 {
+        let hi = match bytes[i * 2] {
+            b'0'..=b'9' => bytes[i * 2] - b'0',
+            b'a'..=b'f' => bytes[i * 2] - b'a' + 10,
+            _ => return None,
+        };
+        let lo = match bytes[i * 2 + 1] {
+            b'0'..=b'9' => bytes[i * 2 + 1] - b'0',
+            b'a'..=b'f' => bytes[i * 2 + 1] - b'a' + 10,
+            _ => return None,
+        };
+        out[i] = (hi << 4) | lo;
     }
     Some(out)
 }
@@ -623,11 +665,25 @@ pub fn frame_digest16(header: &CallV4Header, ciphertext: &[u8]) -> [u8; 16] {
     out
 }
 
-fn frame_digest16_hex(header: &CallV4Header, ciphertext: &[u8]) -> String {
-    hex_encode(&frame_digest16(header, ciphertext))
+#[inline]
+fn write_u32_decimal(buf: &mut [u8], pos: &mut usize, mut v: u32) {
+    let mut tmp = [0u8; 10];
+    let mut i = 10;
+    loop {
+        i -= 1;
+        tmp[i] = b'0' + (v % 10) as u8;
+        v /= 10;
+        if v == 0 {
+            break;
+        }
+    }
+    let slice = &tmp[i..];
+    buf[*pos..*pos + slice.len()].copy_from_slice(slice);
+    *pos += slice.len();
 }
 
-/// Computes the canonical SHA-256 commitment digest over binary `(track_id, key_epoch, seq, hash16)` tuples.
+/// Computes the canonical SHA-256 commitment digest over binary `(track_id, key_epoch, seq, hash16)` tuples
+/// with zero heap allocations.
 pub fn commit_digest_raw(
     room_tag: &[u8; 8],
     sender_tag: u32,
@@ -636,11 +692,32 @@ pub fn commit_digest_raw(
     let mut hasher = Sha256::new();
     hasher.update(ORIGIN_COMMIT_PREFIX);
     hasher.update(room_tag);
-    hasher.update(format!(":{sender_tag}:").as_bytes());
+    let mut hdr_buf = [0u8; 16];
+    let mut pos = 0usize;
+    hdr_buf[pos] = b':';
+    pos += 1;
+    write_u32_decimal(&mut hdr_buf, &mut pos, sender_tag);
+    hdr_buf[pos] = b':';
+    pos += 1;
+    hasher.update(&hdr_buf[..pos]);
+
+    let mut row = [0u8; 64];
     for &(track_id, key_epoch, seq, hash16) in entries {
-        hasher.update(
-            format!("{track_id}:{key_epoch}:{seq}:{};", hex_encode(&hash16)).as_bytes(),
-        );
+        let mut p = 0usize;
+        write_u32_decimal(&mut row, &mut p, u32::from(track_id));
+        row[p] = b':';
+        p += 1;
+        write_u32_decimal(&mut row, &mut p, u32::from(key_epoch));
+        row[p] = b':';
+        p += 1;
+        write_u32_decimal(&mut row, &mut p, seq);
+        row[p] = b':';
+        p += 1;
+        write_hex_bytes(&mut row[p..p + 32], &hash16);
+        p += 32;
+        row[p] = b';';
+        p += 1;
+        hasher.update(&row[..p]);
     }
     let out = hasher.finalize();
     let mut digest = [0u8; 32];
@@ -652,10 +729,30 @@ pub fn commit_digest(room_tag: &[u8; 8], sender_tag: u32, entries: &[OriginCommi
     let mut hasher = Sha256::new();
     hasher.update(ORIGIN_COMMIT_PREFIX);
     hasher.update(room_tag);
-    hasher.update(format!(":{sender_tag}:").as_bytes());
+    let mut hdr_buf = [0u8; 16];
+    let mut pos = 0usize;
+    hdr_buf[pos] = b':';
+    pos += 1;
+    write_u32_decimal(&mut hdr_buf, &mut pos, sender_tag);
+    hdr_buf[pos] = b':';
+    pos += 1;
+    hasher.update(&hdr_buf[..pos]);
+
+    let mut prefix = [0u8; 32];
     for e in entries {
-        hasher
-            .update(format!("{}:{}:{}:{};", e.track_id, e.key_epoch, e.seq, e.hash_hex).as_bytes());
+        let mut p = 0usize;
+        write_u32_decimal(&mut prefix, &mut p, u32::from(e.track_id));
+        prefix[p] = b':';
+        p += 1;
+        write_u32_decimal(&mut prefix, &mut p, u32::from(e.key_epoch));
+        prefix[p] = b':';
+        p += 1;
+        write_u32_decimal(&mut prefix, &mut p, e.seq);
+        prefix[p] = b':';
+        p += 1;
+        hasher.update(&prefix[..p]);
+        hasher.update(e.hash_hex.as_bytes());
+        hasher.update(b";");
     }
     let out = hasher.finalize();
     let mut digest = [0u8; 32];
@@ -666,19 +763,23 @@ pub fn commit_digest(room_tag: &[u8; 8], sender_tag: u32, entries: &[OriginCommi
 pub struct OriginCommitSigner {
     secp: Secp256k1<All>,
     secret: [u8; 32],
+    keypair: Option<Keypair>,
     room_tag: [u8; 8],
     sender_tag: u32,
-    pending: VecDeque<OriginCommitEntry>,
+    pending: VecDeque<(u8, u16, u32, [u8; 16])>,
 }
 
 impl OriginCommitSigner {
     pub fn new(secret: [u8; 32], room_tag: [u8; 8], sender_tag: u32) -> Self {
+        let secp = Secp256k1::new();
+        let keypair = Keypair::from_seckey_slice(&secp, &secret).ok();
         Self {
-            secp: Secp256k1::new(),
+            secp,
             secret,
+            keypair,
             room_tag,
             sender_tag,
-            pending: VecDeque::new(),
+            pending: VecDeque::with_capacity(MAX_ORIGIN_COMMIT_BINARY_ENTRIES),
         }
     }
 
@@ -687,12 +788,12 @@ impl OriginCommitSigner {
     }
 
     pub fn record(&mut self, header: &CallV4Header, ciphertext: &[u8]) {
-        self.pending.push_back(OriginCommitEntry {
-            track_id: header.track_id,
-            key_epoch: header.key_epoch,
-            seq: header.seq,
-            hash_hex: frame_digest16_hex(header, ciphertext),
-        });
+        self.pending.push_back((
+            header.track_id,
+            header.key_epoch,
+            header.seq,
+            frame_digest16(header, ciphertext),
+        ));
         while self.pending.len() > MAX_ORIGIN_COMMIT_BINARY_ENTRIES {
             self.pending.pop_front();
         }
@@ -702,17 +803,58 @@ impl OriginCommitSigner {
         if self.pending.is_empty() {
             return None;
         }
-        let entries: Vec<OriginCommitEntry> = self.pending.drain(..).collect();
-        let digest = commit_digest(&self.room_tag, self.sender_tag, &entries);
-        let keypair = Keypair::from_seckey_slice(&self.secp, &self.secret).ok()?;
+        let raw: Vec<(u8, u16, u32, [u8; 16])> = self.pending.drain(..).collect();
+        let keypair = self.keypair.as_ref()?;
+        let digest = commit_digest_raw(&self.room_tag, self.sender_tag, &raw);
         let sig = self
             .secp
-            .sign_schnorr_with_rng(&digest, &keypair, &mut rand::thread_rng());
+            .sign_schnorr_with_rng(&digest, keypair, &mut rand::thread_rng());
+        let entries = raw
+            .into_iter()
+            .map(|(track_id, key_epoch, seq, hash16)| OriginCommitEntry {
+                track_id,
+                key_epoch,
+                seq,
+                hash_hex: hex_encode(&hash16),
+            })
+            .collect();
         Some(OriginCommitMessage {
             sender_tag: self.sender_tag,
             entries,
             sig_hex: hex_encode(sig.as_ref()),
         })
+    }
+
+    /// Directly signs and packs pending frames into an IC4C binary packet without intermediate hex encoding.
+    pub fn flush_binary(&mut self) -> Option<Vec<u8>> {
+        if self.pending.is_empty() {
+            return None;
+        }
+        let raw: Vec<(u8, u16, u32, [u8; 16])> = self.pending.drain(..).collect();
+        if raw.len() > MAX_ORIGIN_COMMIT_BINARY_ENTRIES {
+            return None;
+        }
+        let keypair = self.keypair.as_ref()?;
+        let digest = commit_digest_raw(&self.room_tag, self.sender_tag, &raw);
+        let sig = self
+            .secp
+            .sign_schnorr_with_rng(&digest, keypair, &mut rand::thread_rng());
+        let mut out = Vec::with_capacity(ORIGIN_COMMIT_HEADER + raw.len() * ORIGIN_COMMIT_ENTRY_BYTES);
+        out.extend_from_slice(b"IC4C");
+        out.extend_from_slice(&self.room_tag);
+        out.extend_from_slice(&self.sender_tag.to_be_bytes());
+        out.extend_from_slice(sig.as_ref());
+        out.push(raw.len() as u8);
+        for (track_id, key_epoch, seq, hash16) in raw {
+            if !is_valid_track_id(track_id) {
+                return None;
+            }
+            out.push(track_id);
+            out.extend_from_slice(&key_epoch.to_be_bytes());
+            out.extend_from_slice(&seq.to_be_bytes());
+            out.extend_from_slice(&hash16);
+        }
+        Some(out)
     }
 }
 
@@ -726,7 +868,7 @@ struct ObservedOriginFrame {
     track_id: u8,
     key_epoch: u16,
     seq: u32,
-    hash_hex: String,
+    hash: [u8; 16],
     ingress_peer: Option<String>,
 }
 
@@ -787,7 +929,7 @@ impl OriginCommitVerifier {
             track_id: header.track_id,
             key_epoch: header.key_epoch,
             seq: header.seq,
-            hash_hex: frame_digest16_hex(header, ciphertext),
+            hash: frame_digest16(header, ciphertext),
             ingress_peer: ingress_peer.map(ToOwned::to_owned),
         };
         if entry.frames.insert(key, obs).is_none() {
@@ -813,16 +955,15 @@ impl OriginCommitVerifier {
         let Some(&x_only) = self.sender_keys.get(&commit.sender_tag) else {
             return invalid();
         };
-        if commit.entries.is_empty()
-            || commit.entries.len() > 64
-            || !commit.entries.iter().all(|e| {
-                e.hash_hex.len() == 32
-                    && e.hash_hex
-                        .bytes()
-                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-            })
-        {
+        if commit.entries.is_empty() || commit.entries.len() > 64 {
             return invalid();
+        }
+        let mut decoded_hashes = Vec::with_capacity(commit.entries.len());
+        for e in &commit.entries {
+            let Some(h16) = hex_decode_16_lower(&e.hash_hex) else {
+                return invalid();
+            };
+            decoded_hashes.push(h16);
         }
         let Some(sig_bytes) = hex_decode(&commit.sig_hex) else {
             return invalid();
@@ -841,7 +982,7 @@ impl OriginCommitVerifier {
         let mut span_by_track_epoch: BTreeMap<(u8, u16), (u32, u32)> = BTreeMap::new();
         let mut per_sender = self.observed_by_sender.get_mut(&commit.sender_tag);
 
-        for entry in &commit.entries {
+        for (entry, expected_hash) in commit.entries.iter().zip(decoded_hashes.iter()) {
             let te_key = (entry.track_id, entry.key_epoch);
             let seq = entry.seq;
             span_by_track_epoch
@@ -858,7 +999,7 @@ impl OriginCommitVerifier {
             if let Some(sender_obs) = per_sender.as_deref_mut() {
                 let key = (entry.track_id, entry.key_epoch, seq);
                 if let Some(seen) = sender_obs.frames.remove(&key) {
-                    if seen.hash_hex == entry.hash_hex {
+                    if &seen.hash == expected_hash {
                         verified += 1;
                     } else {
                         forged += 1;

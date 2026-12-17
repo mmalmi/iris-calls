@@ -1,6 +1,6 @@
 {
   "name": "@iris/calls",
-  "version": "0.1.5",
+  "version": "0.1.6",
   "license": "MIT",
   "type": "module",
   "sideEffects": false,
@@ -59,7 +59,8 @@
   ],
   "scripts": {
     "build": "tsc -p tsconfig.json && node scripts/copy-opus.mjs",
-    "test": "pnpm build && node --test test.mjs"
+    "test": "pnpm build && node --test test.mjs",
+    "bench": "pnpm build && node ../bench/ts-bench.mjs"
   },
   "peerDependencies": {
     "@fips/core": "*",

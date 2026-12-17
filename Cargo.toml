@@ -1,6 +1,6 @@
 [package]
 name = "iris-calls"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 license = "MIT"
 description = "Shared pure-P2P Iris Call Protocol (IC04/IC4B/IC4C), SFrame ChaCha20-Poly1305 E2EE, blind forwarding, sharded topology, receiver subscriptions, and sans-IO group call session."
@@ -25,6 +25,10 @@ path = "rust/src/lib.rs"
 [[example]]
 name = "interop_cli"
 path = "rust/examples/interop_cli.rs"
+
+[[example]]
+name = "bench_calls"
+path = "rust/examples/bench_calls.rs"
 
 [dependencies]
 chacha20poly1305 = "0.10"
