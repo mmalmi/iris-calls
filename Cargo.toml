@@ -1,6 +1,6 @@
 [package]
 name = "iris-calls"
-version = "0.1.3"
+version = "0.1.4"
 edition = "2021"
 license = "MIT"
 description = "Shared pure-P2P Iris Call Protocol (IC04/IC4B/IC4C), SFrame ChaCha20-Poly1305 E2EE, blind forwarding, sharded topology, receiver subscriptions, and sans-IO group call session."
@@ -30,9 +30,14 @@ path = "rust/examples/interop_cli.rs"
 name = "bench_calls"
 path = "rust/examples/bench_calls.rs"
 
+[features]
+default = []
+noise-suppression = ["dep:nnnoiseless"]
+
 [dependencies]
 chacha20poly1305 = "0.10"
 hmac = "0.12"
+nnnoiseless = { version = "0.5.2", default-features = false, optional = true }
 rand = "0.8"
 secp256k1 = { version = "0.30", features = ["rand", "global-context"] }
 serde = { version = "1", features = ["derive"] }

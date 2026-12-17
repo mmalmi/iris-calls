@@ -10,8 +10,13 @@ use serde::{Deserialize, Serialize};
 pub struct VoiceCompressorConfig {
     /// Sample rate in Hz (default `48_000`, clamped to `8_000..=192_000`).
     pub sample_rate: u32,
-    /// When `false`, PCM samples pass through bit-identically while RMS and adaptive VAD still run.
+    /// When `false`, PCM samples pass through bit-identically while RMS and adaptive VAD still run
+    /// (unless `noise_suppression` is separately enabled).
     pub enabled: bool,
+    /// When `true` (and compiled with feature `noise-suppression` at 48 kHz), runs pure-Rust
+    /// RNNoise (`nnnoiseless`) noise suppression before dynamics leveling.
+    #[serde(default)]
+    pub noise_suppression: bool,
     /// First-order high-pass filter cutoff in Hz to remove DC offset and low rumble (default `80.0`).
     pub high_pass_hz: f32,
     /// Target speech RMS linear amplitude (`0.16` ≈ `-16 dBFS`).
@@ -43,6 +48,7 @@ impl Default for VoiceCompressorConfig {
         Self {
             sample_rate: 48_000,
             enabled: true,
+            noise_suppression: cfg!(feature = "noise-suppression"),
             high_pass_hz: 80.0,
             target_rms: 0.16,
             ratio: 4.0,
@@ -104,8 +110,8 @@ fn soft_limit(sample: f32, ceiling: f32) -> f32 {
     if sample < 0.0 { -limited } else { limited }
 }
 
-/// Real-time mono voice leveler, compressor, soft-knee limiter, and adaptive noise-floor VAD.
-#[derive(Debug, Clone)]
+/// Real-time mono voice leveler, compressor, soft-knee limiter, optional RNNoise noise
+/// suppressor, and adaptive noise-floor VAD.
 pub struct VoiceCompressor {
     config: VoiceCompressorConfig,
     sample_rate: f32,
@@ -122,6 +128,22 @@ pub struct VoiceCompressor {
     noise_floor: f32,
     hangover_samples: f32,
     vad_hold_samples: f32,
+    #[cfg(feature = "noise-suppression")]
+    denoiser: Box<nnnoiseless::DenoiseState<'static>>,
+    #[cfg(feature = "noise-suppression")]
+    denoise_in: [f32; nnnoiseless::FRAME_SIZE],
+    #[cfg(feature = "noise-suppression")]
+    denoise_out: [f32; nnnoiseless::FRAME_SIZE],
+}
+
+impl std::fmt::Debug for VoiceCompressor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VoiceCompressor")
+            .field("config", &self.config)
+            .field("gain", &self.gain)
+            .field("noise_floor", &self.noise_floor)
+            .finish()
+    }
 }
 
 impl VoiceCompressor {
@@ -158,6 +180,12 @@ impl VoiceCompressor {
             noise_floor: 0.001,
             hangover_samples: (config.vad_hangover_ms * 0.001) * sample_rate,
             vad_hold_samples: 0.0,
+            #[cfg(feature = "noise-suppression")]
+            denoiser: nnnoiseless::DenoiseState::new(),
+            #[cfg(feature = "noise-suppression")]
+            denoise_in: [0.0; nnnoiseless::FRAME_SIZE],
+            #[cfg(feature = "noise-suppression")]
+            denoise_out: [0.0; nnnoiseless::FRAME_SIZE],
             config,
         }
     }
@@ -179,12 +207,24 @@ impl VoiceCompressor {
         }
     }
 
+    pub fn noise_suppression(&self) -> bool {
+        self.config.noise_suppression
+    }
+
+    pub fn set_noise_suppression(&mut self, enabled: bool) {
+        self.config.noise_suppression = enabled;
+    }
+
     pub fn reset(&mut self) {
         self.hp_prev_in = 0.0;
         self.hp_prev_out = 0.0;
         self.gain = 1.0;
         self.noise_floor = 0.001;
         self.vad_hold_samples = 0.0;
+        #[cfg(feature = "noise-suppression")]
+        {
+            self.denoiser = nnnoiseless::DenoiseState::new();
+        }
     }
 
     /// Process a mono f32 PCM frame in place without allocating.
@@ -207,10 +247,16 @@ impl VoiceCompressor {
             };
         }
 
-        // Pass 1: 1st-order high-pass filter and input speech-band RMS.
-        // In bypass mode we keep `samples` untouched and compute raw output RMS separately.
+        // Pass 1: 1st-order high-pass filter and raw input RMS.
+        // When both compressor and noise suppression are disabled, leave `samples` untouched.
         let use_hpf = self.config.high_pass_hz > 0.0;
         let enabled = self.config.enabled;
+        #[cfg(feature = "noise-suppression")]
+        let use_ns = self.config.noise_suppression && self.config.sample_rate == 48_000;
+        #[cfg(not(feature = "noise-suppression"))]
+        let use_ns = false;
+        let mutate_samples = enabled || use_ns;
+
         let mut hp_sum_sq = 0.0_f64;
         let mut raw_sum_sq = 0.0_f64;
         for sample in samples.iter_mut() {
@@ -224,13 +270,47 @@ impl VoiceCompressor {
                 raw
             };
             hp_sum_sq += (filtered as f64) * (filtered as f64);
-            if enabled {
+            if mutate_samples {
                 *sample = filtered;
             } else {
                 raw_sum_sq += (raw as f64) * (raw as f64);
             }
         }
-        let input_rms = (hp_sum_sq / len as f64).sqrt() as f32;
+        let raw_input_rms = (hp_sum_sq / len as f64).sqrt() as f32;
+
+        // Pass 1.5: Optional pure-Rust RNNoise noise suppression before VAD & dynamics leveling.
+        #[cfg(feature = "noise-suppression")]
+        let (input_rms, ns_vad_prob) = if use_ns {
+            let mut clean_sum_sq = 0.0_f64;
+            let mut max_vad = 0.0_f32;
+            let chunk_size = nnnoiseless::FRAME_SIZE;
+            let full_chunks = len / chunk_size;
+            for c in 0..full_chunks {
+                let offset = c * chunk_size;
+                for i in 0..chunk_size {
+                    self.denoise_in[i] = samples[offset + i] * 32_767.0;
+                }
+                let prob = self
+                    .denoiser
+                    .process_frame(&mut self.denoise_out, &self.denoise_in);
+                if prob > max_vad {
+                    max_vad = prob;
+                }
+                for i in 0..chunk_size {
+                    let v = self.denoise_out[i] * (1.0 / 32_767.0);
+                    samples[offset + i] = v;
+                    clean_sum_sq += (v as f64) * (v as f64);
+                }
+            }
+            for sample in &samples[full_chunks * chunk_size..] {
+                clean_sum_sq += (*sample as f64) * (*sample as f64);
+            }
+            ((clean_sum_sq / len as f64).sqrt() as f32, max_vad)
+        } else {
+            (raw_input_rms, 1.0_f32)
+        };
+        #[cfg(not(feature = "noise-suppression"))]
+        let (input_rms, ns_vad_prob) = (raw_input_rms, 1.0_f32);
 
         // Pass 2: Adaptive noise-floor tracking and speech gate / VAD with hangover.
         let frame_sec = (len as f32 / self.sample_rate).max(0.001);
@@ -255,7 +335,10 @@ impl VoiceCompressor {
             .config
             .speech_gate_rms
             .max(self.noise_floor * self.config.noise_gate_multiplier);
-        let speech_detected = input_rms >= gate_threshold;
+        // When RNNoise is active, require its neural VAD probability alongside energy so
+        // residual broadband fan/keyboard noise never triggers VAD or +18 dB upward gain.
+        let speech_detected =
+            input_rms >= gate_threshold && (!use_ns || ns_vad_prob >= 0.30);
         if speech_detected {
             self.vad_hold_samples = self.hangover_samples;
         } else {
@@ -264,10 +347,14 @@ impl VoiceCompressor {
         let voice_active = speech_detected || self.vad_hold_samples > 0.0;
 
         if !enabled {
-            let raw_rms = (raw_sum_sq / len as f64).sqrt() as f32;
+            let out_rms = if mutate_samples {
+                input_rms
+            } else {
+                (raw_sum_sq / len as f64).sqrt() as f32
+            };
             return VoiceFrameStats {
-                input_rms,
-                output_rms: raw_rms,
+                input_rms: raw_input_rms,
+                output_rms: out_rms,
                 gain_db: 0.0,
                 voice_active,
                 noise_floor: self.noise_floor,
@@ -323,7 +410,7 @@ impl VoiceCompressor {
         self.gain = gain;
 
         VoiceFrameStats {
-            input_rms,
+            input_rms: raw_input_rms,
             output_rms: (out_sum_sq / len as f64).sqrt() as f32,
             gain_db: linear_to_db(gain),
             voice_active,
@@ -392,6 +479,7 @@ mod tests {
     fn bypass_mode_preserves_samples_bit_exactly_while_running_vad() {
         let mut comp = VoiceCompressor::new(VoiceCompressorConfig {
             enabled: false,
+            noise_suppression: false,
             ..Default::default()
         });
         let original = sine_frame(0.02, 440.0, 48_000, 960, 0);
@@ -400,5 +488,62 @@ mod tests {
         assert_eq!(buf, original, "bypass must leave PCM bit-identical");
         assert_eq!(stats.gain_db, 0.0);
         assert!(stats.voice_active);
+    }
+
+    #[cfg(feature = "noise-suppression")]
+    #[test]
+    fn rnnoise_attenuates_steady_fan_noise_and_preserves_speech_leveling() {
+        let mut comp = VoiceCompressor::new(VoiceCompressorConfig::default());
+        assert!(comp.noise_suppression());
+
+        // 1. Steady room/fan (1/f pink) noise at ~0.009 RMS (~-41 dBFS) gets crushed by RNNoise
+        //    and never triggers VAD or upward compressor boost.
+        let mut seed = 0x1234_5678u32;
+        let mut pink = 0.0f32;
+        let mut last_noise = None;
+        for _ in 0..40 {
+            let mut noise: Vec<f32> = (0..960)
+                .map(|_| {
+                    seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                    let w = (seed as i32 as f32 / i32::MAX as f32) * 0.05;
+                    pink = 0.85 * pink + 0.15 * w;
+                    pink
+                })
+                .collect();
+            last_noise = Some(comp.process_in_place(&mut noise));
+        }
+        let noise_stats = last_noise.unwrap();
+        assert!(
+            !noise_stats.voice_active,
+            "RNNoise must keep fan noise from opening VAD: {noise_stats:?}"
+        );
+        assert!(
+            noise_stats.gain_db.abs() < 0.5,
+            "compressor must not boost fan noise: {noise_stats:?}"
+        );
+        assert!(
+            noise_stats.input_rms > 0.006 && noise_stats.output_rms < noise_stats.input_rms * 0.1,
+            "expected >20 dB steady fan-noise attenuation, got {noise_stats:?}"
+        );
+
+        // 2. Quiet voiced harmonic speech (~0.025 RMS) survives RNNoise intact and gets leveled up.
+        let mut last_voice = None;
+        for f in 0..35 {
+            let mut voice: Vec<f32> = (0..960)
+                .map(|i| {
+                    let t = (f * 960 + i) as f32 / 48_000.0;
+                    0.024 * (std::f32::consts::TAU * 140.0 * t).sin()
+                        + 0.018 * (std::f32::consts::TAU * 420.0 * t).sin()
+                        + 0.012 * (std::f32::consts::TAU * 840.0 * t).sin()
+                })
+                .collect();
+            last_voice = Some(comp.process_in_place(&mut voice));
+        }
+        let voice_stats = last_voice.unwrap();
+        assert!(voice_stats.voice_active, "voiced speech must trigger VAD: {voice_stats:?}");
+        assert!(
+            voice_stats.gain_db > 10.0 && voice_stats.output_rms > 0.10,
+            "voiced speech must survive RNNoise and level up cleanly: {voice_stats:?}"
+        );
     }
 }
