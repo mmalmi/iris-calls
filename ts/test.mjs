@@ -26,6 +26,7 @@ import {
   TRACK_SCREEN,
   TRACK_VIDEO_HIGH,
   TRACK_VIDEO_LOW,
+  VoiceCompressor,
   aggregatePublisherDemand,
   buildCallV4Aad,
   callAudioWorklet,
@@ -868,4 +869,51 @@ test('Track-aware sharding splits HD video and screen across 3 helpers in a 16-p
     hdHelpersUsed.add(r.primary)
   }
   assert.ok(hdHelpersUsed.size >= 2, `expected HD viewers spread across multiple helpers, got ${hdHelpersUsed.size}`)
+})
+
+test('VoiceCompressor boosts quiet speech without pumping room noise, limits shouts, and supports bit-exact bypass', () => {
+  const sineFrame = (amp, freqHz, sampleRate, len, phaseStart) => {
+    const out = new Float32Array(len)
+    for (let i = 0; i < len; i++) {
+      out[i] = amp * Math.sin((2 * Math.PI * freqHz * (phaseStart + i)) / sampleRate)
+    }
+    return out
+  }
+
+  const comp = new VoiceCompressor()
+  let noiseStats = null
+  for (let i = 0; i < 30; i++) {
+    noiseStats = comp.processInPlace(sineFrame(0.0008, 300, 48_000, 960, i * 960))
+  }
+  assert.equal(noiseStats.voiceActive, false)
+  assert.ok(Math.abs(noiseStats.gainDb) < 0.5)
+  assert.ok(noiseStats.outputRms < 0.0015)
+
+  let quietStats = null
+  for (let i = 0; i < 30; i++) {
+    quietStats = comp.processInPlace(sineFrame(0.02, 440, 48_000, 960, i * 960))
+  }
+  assert.equal(quietStats.voiceActive, true)
+  assert.ok(quietStats.gainDb > 12.0, `expected >12 dB boost, got ${quietStats.gainDb}`)
+  assert.ok(quietStats.outputRms > 0.09 && quietStats.outputRms < 0.22)
+
+  let maxPeak = 0
+  let loudStats = null
+  for (let i = 0; i < 15; i++) {
+    const shout = sineFrame(0.95, 440, 48_000, 960, i * 960)
+    loudStats = comp.processInPlace(shout)
+    for (let j = 0; j < shout.length; j++) maxPeak = Math.max(maxPeak, Math.abs(shout[j]))
+  }
+  assert.equal(loudStats.voiceActive, true)
+  assert.ok(loudStats.gainDb < -3.0, `expected downward compression, got ${loudStats.gainDb}`)
+  assert.ok(maxPeak <= 0.901, `expected peak <= ceiling, got ${maxPeak}`)
+
+  // Bypass leaves samples bit-exact while still reporting adaptive VAD.
+  const bypass = new VoiceCompressor({ enabled: false })
+  const orig = sineFrame(0.02, 440, 48_000, 960, 0)
+  const copy = new Float32Array(orig)
+  const stats = bypass.processInPlace(copy)
+  assert.deepEqual(copy, orig)
+  assert.equal(stats.gainDb, 0)
+  assert.equal(stats.voiceActive, true)
 })

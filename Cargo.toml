@@ -1,6 +1,6 @@
 [package]
 name = "iris-calls"
-version = "0.1.2"
+version = "0.1.3"
 edition = "2021"
 license = "MIT"
 description = "Shared pure-P2P Iris Call Protocol (IC04/IC4B/IC4C), SFrame ChaCha20-Poly1305 E2EE, blind forwarding, sharded topology, receiver subscriptions, and sans-IO group call session."

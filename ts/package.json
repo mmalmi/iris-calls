@@ -1,6 +1,6 @@
 {
   "name": "@iris/calls",
-  "version": "0.1.7",
+  "version": "0.1.8",
   "license": "MIT",
   "type": "module",
   "sideEffects": false,
@@ -43,6 +43,10 @@
     "./quality": {
       "types": "./dist/quality.d.ts",
       "default": "./dist/quality.js"
+    },
+    "./audio": {
+      "types": "./dist/audio.d.ts",
+      "default": "./dist/audio.js"
     },
     "./audioWorklet": {
       "types": "./dist/audioWorklet.d.ts",

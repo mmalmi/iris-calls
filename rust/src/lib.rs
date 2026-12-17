@@ -4,6 +4,7 @@
 //! pairwise ECDH sender-key wrapping, BIP-340 Schnorr origin commitments,
 //! receiver-driven subscriptions, and Rendezvous HRW topology with `iris-meet`
 //! and `iris-chat` web while keeping 1:1 `IC03` calls on port `39511` intact.
+pub mod audio;
 pub mod crypto;
 pub mod forwarder;
 pub mod session;
